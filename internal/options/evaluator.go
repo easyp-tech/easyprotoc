@@ -292,17 +292,8 @@ func evaluateNodeOptions(table *linker.SymbolTable, fileID uint32, f *parser.AST
 				out = append(out, msgBytes...)
 			}
 		} else {
-			// Scalar / Enum extension
-			for _, as := range grp.assignments {
-				if as.val.ValKind == parser.OptionValList {
-					for ei := as.val.SubOptions.Start; ei < as.val.SubOptions.End(); ei++ {
-						elem := &f.Options[f.ChildIndices[ei]]
-						encodeScalarOrEnum(&out, tag, grp.sym.TypeKind, grp.sym.TypeName, table, fileID, f, scope, elem)
-					}
-				} else {
-					encodeScalarOrEnum(&out, tag, grp.sym.TypeKind, grp.sym.TypeName, table, fileID, f, scope, as.val)
-				}
-			}
+			info := linker.FieldInfo{TagNumber: tag, TypeKind: grp.sym.TypeKind, TypeName: grp.sym.TypeName, IsPacked: grp.sym.IsPacked}
+			out = encodeScalarField(out, info, grp.assignments, table, fileID, f, scope)
 		}
 	}
 
@@ -429,21 +420,60 @@ func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, 
 				msgBuf = append(msgBuf, subBytes...)
 			}
 		} else {
-			// Scalar / Enum field
-			for _, as := range grp.assignments {
-				if as.val.ValKind == parser.OptionValList {
-					for ei := as.val.SubOptions.Start; ei < as.val.SubOptions.End(); ei++ {
-						elem := &f.Options[f.ChildIndices[ei]]
-						encodeScalarOrEnum(&msgBuf, tag, grp.info.TypeKind, grp.info.TypeName, table, fileID, f, scope, elem)
-					}
-				} else {
-					encodeScalarOrEnum(&msgBuf, tag, grp.info.TypeKind, grp.info.TypeName, table, fileID, f, scope, as.val)
-				}
-			}
+			msgBuf = encodeScalarField(msgBuf, grp.info, grp.assignments, table, fileID, f, scope)
 		}
 	}
 
 	return msgBuf
+}
+
+// encodeScalarField writes the values of one scalar or enum field of an
+// option message the way protoc serializes the parsed message: a packed field
+// as one length-delimited run, and no zero value for a field without presence.
+func encodeScalarField(buf []byte, info linker.FieldInfo, assignments []assignment, table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, scope string) []byte {
+	var values []*parser.OptionNode
+	for _, as := range assignments {
+		if as.val.ValKind != parser.OptionValList {
+			values = append(values, as.val)
+			continue
+		}
+		for ei := as.val.SubOptions.Start; ei < as.val.SubOptions.End(); ei++ {
+			values = append(values, &f.Options[f.ChildIndices[ei]])
+		}
+	}
+	tagSize := len(appendTag(nil, uint32(info.TagNumber), 0))
+	var packed []byte
+	for _, v := range values {
+		var field []byte
+		encodeScalarOrEnum(&field, info.TagNumber, info.TypeKind, info.TypeName, table, fileID, f, scope, v)
+		if len(field) == 0 {
+			continue
+		}
+		value := field[tagSize:]
+		switch {
+		case info.IsPacked:
+			packed = append(packed, value...)
+		case info.Implicit && isZero(value):
+		default:
+			buf = append(buf, field...)
+		}
+	}
+	if len(packed) > 0 {
+		buf = appendBytesField(buf, uint32(info.TagNumber), packed)
+	}
+	return buf
+}
+
+// isZero reports whether an encoded value, without its tag, is the zero of
+// its type: a zero varint, all-zero fixed bits or an empty length-delimited
+// value. Negative zero keeps its sign bit and is not zero, as in protoc.
+func isZero(value []byte) bool {
+	for _, b := range value {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func encodeScalarOrEnum(buf *[]byte, tag int32, typeKind parser.FieldTypeKind, typeName string, table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, scope string, opt *parser.OptionNode) {
