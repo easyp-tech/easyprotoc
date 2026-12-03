@@ -153,3 +153,62 @@ message Card {
 		t.Errorf("expected .google.actions.sdk.v2.conversation.Image.ImageFill, got %q", fld.TypeName.String(fCard.Src))
 	}
 }
+
+func TestCrossFileFieldEncodingFollowsTheResolvedType(t *testing.T) {
+	t.Parallel()
+	fOther := parseTestFile(t, "other.proto", `
+syntax = "proto3";
+package other;
+
+message Item { int32 a = 1; }
+enum Kind { KIND_UNSPECIFIED = 0; }
+`)
+	fMain := parseTestFile(t, "main.proto", `
+syntax = "proto3";
+package main;
+
+import "other.proto";
+
+message Box {
+  other.Item item = 1;
+  repeated other.Item items = 2;
+  other.Kind kind = 3;
+  repeated other.Kind kinds = 4;
+  extensions 100 to 199;
+}
+
+extend Box {
+  repeated other.Item ext_items = 100;
+  repeated other.Kind ext_kinds = 101;
+}
+`)
+	files := []*parser.ASTFile{fOther, fMain}
+	table := linker.NewSymbolTable(files, map[string]*parser.ASTFile{"other.proto": fOther, "main.proto": fMain})
+	table.ResolveTypes()
+
+	fields := table.MessageFields[".main.Box"]
+	cases := []struct {
+		name             string
+		implicit, packed bool
+	}{
+		{"item", false, false},
+		{"items", false, false},
+		{"kind", true, false},
+		{"kinds", false, true},
+	}
+	for _, tc := range cases {
+		info := fields[tc.name]
+		if info.Implicit != tc.implicit || info.IsPacked != tc.packed {
+			t.Errorf("field %s: implicit=%v packed=%v, want implicit=%v packed=%v", tc.name, info.Implicit, info.IsPacked, tc.implicit, tc.packed)
+		}
+		sym := table.Symbols[table.ByName["main.Box."+tc.name]]
+		if sym.IsPacked != tc.packed || sym.TypeKind != info.TypeKind {
+			t.Errorf("field symbol %s: packed=%v kind=%v, want packed=%v kind=%v", tc.name, sym.IsPacked, sym.TypeKind, tc.packed, info.TypeKind)
+		}
+	}
+	for name, packed := range map[string]bool{"main.ext_items": false, "main.ext_kinds": true} {
+		if sym := table.Symbols[table.ByName[name]]; sym.IsPacked != packed {
+			t.Errorf("extension %s: packed=%v, want %v", name, sym.IsPacked, packed)
+		}
+	}
+}

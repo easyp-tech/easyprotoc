@@ -78,4 +78,5 @@ type FieldInfo struct {
 	TypeName  string // Canonical type name with leading dot
 	Label     parser.FieldLabel
 	IsPacked  bool
+	Implicit  bool // singular field without presence: protoc drops its zero value
 }

@@ -172,6 +172,9 @@ func (t *SymbolTable) resolveExtension(fileID uint32, f *parser.ASTFile, ext *pa
 			ext.TypeName = f.InternString(canonical)
 			t.Symbols[extSymID].TypeKind = ext.TypeKind
 			t.Symbols[extSymID].TypeName = canonical
+			if ext.TypeKind == parser.TypeMessage {
+				t.Symbols[extSymID].IsPacked = false
+			}
 		}
 	}
 }
@@ -198,12 +201,25 @@ func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx ui
 				fld.TypeName = f.InternString(canonical)
 			}
 
-			// Update FieldInfo
+			// Update FieldInfo and the field symbol: the encoding was indexed
+			// before the type resolved, and a message field has neither
+			// implicit presence nor packing.
 			fldName := fld.Name.String(f.Src)
+			message := fld.TypeKind == parser.TypeMessage
 			if info, ok := t.MessageFields[canonicalMsg][fldName]; ok {
 				info.TypeKind = fld.TypeKind
 				info.TypeName = fld.TypeName.String(f.Src)
+				if message {
+					info.Implicit, info.IsPacked = false, false
+				}
 				t.MessageFields[canonicalMsg][fldName] = info
+			}
+			if symID, ok := t.ByName[joinScope(mFullName, fldName)]; ok {
+				t.Symbols[symID].TypeKind = fld.TypeKind
+				t.Symbols[symID].TypeName = fld.TypeName.String(f.Src)
+				if message {
+					t.Symbols[symID].IsPacked = false
+				}
 			}
 		}
 	}
