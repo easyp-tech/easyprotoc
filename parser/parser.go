@@ -113,6 +113,23 @@ func (p *Parser) peek() lexer.Token {
 	return p.tokens.Token(p.tokIdx)
 }
 
+func (p *Parser) peekNth(n int) lexer.Token {
+	idx := p.tokIdx
+	for idx < p.tokens.Len() {
+		k := p.tokens.Kinds[idx]
+		if k == lexer.KindLineComment || k == lexer.KindBlockComment {
+			idx++
+			continue
+		}
+		if n == 0 {
+			return p.tokens.Token(idx)
+		}
+		n--
+		idx++
+	}
+	return lexer.Token{Kind: 0, Start: uint32(len(p.src)), Len: 0}
+}
+
 func (p *Parser) next() lexer.Token {
 	t := p.peek()
 	if !p.atEnd() {
@@ -362,8 +379,9 @@ func (p *Parser) ParseFile() (*ASTFile, error) {
 			p.file.Decls = append(p.file.Decls, DeclRef{Kind: DeclService, Index: svcIdx})
 		case "extend":
 			p.next()
-			extBlockIdx, extensions := p.parseExtend(nil, tok)
+			extBlockIdx, extensions, groupMsgs := p.parseExtend(false, tok)
 			topExtensions = append(topExtensions, extensions...)
+			topMsgs = append(topMsgs, groupMsgs...)
 			p.file.Decls = append(p.file.Decls, DeclRef{Kind: DeclExtend, Index: extBlockIdx})
 		default:
 			p.errorAt(tok, fmt.Sprintf("unknown top-level declaration '%s'", ident))
@@ -846,6 +864,31 @@ func (p *Parser) parseOptionValueLiteral() *OptionNode {
 	return nil
 }
 
+func (p *Parser) parseBracketedExtName() TextSpan {
+	first := p.parseFullIdent()
+	if first.IsEmpty() {
+		return first
+	}
+	if !p.matchPunct('/') {
+		return first
+	}
+	var sb strings.Builder
+	sb.WriteString(first.String(p.src))
+	for {
+		sb.WriteByte('/')
+		seg := p.parseFullIdent()
+		if seg.IsEmpty() {
+			p.errorAt(p.peek(), "expected type name after '/'")
+			break
+		}
+		sb.WriteString(seg.String(p.src))
+		if !p.matchPunct('/') {
+			break
+		}
+	}
+	return p.internString(sb.String())
+}
+
 func (p *Parser) parseAggregateField() *OptionNode {
 	startTok := p.peek()
 	namePartsStart := uint32(len(p.file.OptionNameParts))
@@ -854,7 +897,7 @@ func (p *Parser) parseAggregateField() *OptionNode {
 	var partName TextSpan
 	if p.matchPunct('[') {
 		isExt = true
-		partName = p.parseFullIdent()
+		partName = p.parseBracketedExtName()
 		if !p.expectPunct(']') {
 			return nil
 		}
@@ -882,7 +925,7 @@ func (p *Parser) parseAggregateField() *OptionNode {
 		var subName TextSpan
 		if p.matchPunct('[') {
 			subIsExt = true
-			subName = p.parseFullIdent()
+			subName = p.parseBracketedExtName()
 			if !p.expectPunct(']') {
 				return nil
 			}
@@ -908,10 +951,10 @@ func (p *Parser) parseAggregateField() *OptionNode {
 	namePartsCount := uint32(len(p.file.OptionNameParts)) - namePartsStart
 	nameSpan := TextSpan{Start: startTok.Start, End: p.prevEnd}
 
-	// Separator in aggregate can be ':', '=', or omitted before '{' or '<'
+	// Separator in aggregate can be ':', '=', or omitted before '{', '<', or '['
 	if !p.matchPunct(':') && !p.matchPunct('=') {
 		tok := p.peek()
-		if tok.Kind != lexer.KindPunct || (p.src[tok.Start] != '{' && p.src[tok.Start] != '<') {
+		if tok.Kind != lexer.KindPunct || (p.src[tok.Start] != '{' && p.src[tok.Start] != '<' && p.src[tok.Start] != '[') {
 			p.errorAt(tok, "expected ':' or '='")
 			return nil
 		}
@@ -947,7 +990,11 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 		return msgIdx, true
 	}
 	openBraceSpan := TextSpan{Start: openBraceTok.Start, End: openBraceTok.Start + openBraceTok.Len}
+	p.parseMessageBody(msgIdx, msgTok.Start, openBraceSpan)
+	return msgIdx, true
+}
 
+func (p *Parser) parseMessageBody(msgIdx uint32, startPos uint32, openBraceSpan TextSpan) {
 	fieldIndices := make([]uint32, 0, 16)
 	nestedMsgIndices := make([]uint32, 0, 8)
 	nestedEnumIndices := make([]uint32, 0, 4)
@@ -959,8 +1006,7 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 	mOptionIndices := make([]uint32, 0, 4)
 	decls := make([]DeclRef, 0, 16)
 
-	msg := &p.file.Messages[msgIdx]
-	msgNameStr := name.String(p.src)
+	msgNameStr := p.file.Messages[msgIdx].Name.String(p.src)
 	seenFields := make(map[string]bool)
 	usedTags := make(map[int32]string)
 
@@ -1010,7 +1056,7 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 		switch kw {
 		case "message":
 			p.next()
-			subIdx, ok := p.parseMessage(msg, tok)
+			subIdx, ok := p.parseMessage(nil, tok)
 			if !ok {
 				continue
 			}
@@ -1018,7 +1064,7 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 			decls = append(decls, DeclRef{Kind: DeclMessage, Index: subIdx})
 		case "enum":
 			p.next()
-			subIdx, ok := p.parseEnum(msg, tok)
+			subIdx, ok := p.parseEnum(nil, tok)
 			if !ok {
 				continue
 			}
@@ -1026,14 +1072,16 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 			decls = append(decls, DeclRef{Kind: DeclEnum, Index: subIdx})
 		case "extend":
 			p.next()
-			extBlockIdx, newExts := p.parseExtend(msg, tok)
+			extBlockIdx, newExts, groupMsgs := p.parseExtend(true, tok)
 			extIndices = append(extIndices, newExts...)
+			nestedMsgIndices = append(nestedMsgIndices, groupMsgs...)
 			decls = append(decls, DeclRef{Kind: DeclExtend, Index: extBlockIdx})
 		case "oneof":
 			p.next()
-			ooIdx, ooFields := p.parseOneof(msg, int32(len(oneofIndices)), tok)
+			ooIdx, ooFields, ooGroups := p.parseOneof(msgNameStr, int32(len(oneofIndices)), tok)
 			oneofIndices = append(oneofIndices, ooIdx)
 			fieldIndices = append(fieldIndices, ooFields...)
+			nestedMsgIndices = append(nestedMsgIndices, ooGroups...)
 			decls = append(decls, DeclRef{Kind: DeclOneof, Index: ooIdx})
 			for _, fIdx := range ooFields {
 				decls = append(decls, DeclRef{Kind: DeclField, Index: fIdx})
@@ -1055,14 +1103,14 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 			}
 		case "map":
 			p.next()
-			fldIdx, entryMsgIdx := p.parseMapField(msg, tok)
+			fldIdx, entryMsgIdx := p.parseMapField(nil, tok)
 			nestedMsgIndices = append(nestedMsgIndices, entryMsgIdx)
 			fieldIndices = append(fieldIndices, fldIdx)
 			decls = append(decls, DeclRef{Kind: DeclField, Index: fldIdx})
 			checkField(fldIdx)
 		default:
 			// Normal field or group
-			fldIdx, groupMsgIdx, isGroup, ok := p.parseFieldOrGroup(msg)
+			fldIdx, groupMsgIdx, isGroup, ok := p.parseFieldOrGroup(msgNameStr)
 			if ok {
 				if isGroup {
 					nestedMsgIndices = append(nestedMsgIndices, groupMsgIdx)
@@ -1080,7 +1128,7 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 
 	end := p.tokens.Starts[p.tokIdx-1] + p.tokens.Lens[p.tokIdx-1]
 	m := &p.file.Messages[msgIdx]
-	m.Span = TextSpan{Start: msgTok.Start, End: end}
+	m.Span = TextSpan{Start: startPos, End: end}
 	m.OpenBraceSpan = openBraceSpan
 	m.Fields = p.storeIndices(fieldIndices)
 	m.NestedMessages = p.storeIndices(nestedMsgIndices)
@@ -1092,11 +1140,9 @@ func (p *Parser) parseMessage(parent *MessageNode, msgTok lexer.Token) (uint32, 
 	m.ReservedNames = p.storeIndices(resNameIndices)
 	m.Options = p.storeIndices(mOptionIndices)
 	m.Decls = decls
-
-	return msgIdx, true
 }
 
-func (p *Parser) parseFieldOrGroup(msg *MessageNode) (fldIdx uint32, groupMsgIdx uint32, isGroup bool, ok bool) {
+func (p *Parser) parseFieldOrGroup(msgName string) (fldIdx uint32, groupMsgIdx uint32, isGroup bool, ok bool) {
 	startTok := p.peek()
 	label := LabelUnspecified
 	var labelSpan TextSpan
@@ -1119,6 +1165,9 @@ func (p *Parser) parseFieldOrGroup(msg *MessageNode) (fldIdx uint32, groupMsgIdx
 		// Label omitted
 		if p.file.Syntax == SyntaxProto3 || p.file.Syntax == SyntaxEditions {
 			label = LabelOptional
+		} else {
+			p.errorAt(startTok, "Expected \"required\", \"optional\", or \"repeated\".")
+			label = LabelOptional
 		}
 	}
 
@@ -1126,7 +1175,7 @@ func (p *Parser) parseFieldOrGroup(msg *MessageNode) (fldIdx uint32, groupMsgIdx
 	groupKwTok := p.peek()
 	if p.matchIdent("group") {
 		var grpOk bool
-		fldIdx, groupMsgIdx, grpOk = p.parseGroup(msg, label, labelSpan, startTok, groupKwTok)
+		fldIdx, groupMsgIdx, grpOk = p.parseGroup(msgName, label, labelSpan, startTok, groupKwTok, -1, TextSpan{}, TextSpan{}, false)
 		return fldIdx, groupMsgIdx, true, grpOk
 	}
 
@@ -1162,29 +1211,7 @@ func (p *Parser) parseFieldOrGroup(msg *MessageNode) (fldIdx uint32, groupMsgIdx
 	numVal, _ := strconv.ParseInt(string(p.src[numTok.Start:numTok.Start+numTok.Len]), 0, 32)
 	numSpan := TextSpan{Start: numTok.Start, End: numTok.Start + numTok.Len}
 
-	msgName := ""
-	if msg != nil {
-		msgName = msg.Name.String(p.src)
-	}
-	if numVal <= 0 {
-		p.semanticErrorAt(numTok, "Field numbers must be positive integers.")
-		if msgName != "" {
-			p.semanticErrorAt(numTok, fmt.Sprintf("Suggested field numbers for %s: 1", msgName))
-		}
-	} else if numVal >= 19000 && numVal <= 19999 {
-		p.file.Errors = append(p.file.Errors, Diagnostic{
-			Path:     p.displayPath(),
-			Line:     0,
-			Col:      0,
-			Message:  "Field numbers 19000 through 19999 are reserved for the protocol buffer library implementation.",
-			Semantic: true,
-		})
-	} else if numVal > 536870911 {
-		p.semanticErrorAt(numTok, "Field numbers cannot be greater than 536870911.")
-		if msgName != "" {
-			p.semanticErrorAt(numTok, fmt.Sprintf("Suggested field numbers for %s: 1", msgName))
-		}
-	}
+	p.checkFieldNumber(numTok, numVal, msgName)
 
 	// Field options [ ... ]
 	var customJSONName TextSpan
@@ -1194,7 +1221,8 @@ func (p *Parser) parseFieldOrGroup(msg *MessageNode) (fldIdx uint32, groupMsgIdx
 	var defaultValSpan TextSpan
 	var optionsSpan TextSpan
 	var defaultOpt TextSpan
-	fldOptionIndices := p.parseFieldOptions(&customJSONName, &customJSONOpt, &customJSONVal, &defaultVal, &defaultValSpan, &defaultOpt, &optionsSpan)
+	var defaultValKind OptionValKind
+	fldOptionIndices := p.parseFieldOptions(&customJSONName, &customJSONOpt, &customJSONVal, &defaultVal, &defaultValSpan, &defaultOpt, &defaultValKind, &optionsSpan)
 
 	if !p.matchPunct(';') {
 		if len(p.file.Errors) > 0 {
@@ -1220,6 +1248,7 @@ func (p *Parser) parseFieldOrGroup(msg *MessageNode) (fldIdx uint32, groupMsgIdx
 		Options:           p.storeIndices(fldOptionIndices),
 		CustomJSONName:    customJSONName,
 		DefaultVal:        defaultVal,
+		DefaultValKind:    defaultValKind,
 		LabelSpan:         labelSpan,
 		NumberSpan:        numSpan,
 		OptionsSpan:       optionsSpan,
@@ -1231,8 +1260,30 @@ func (p *Parser) parseFieldOrGroup(msg *MessageNode) (fldIdx uint32, groupMsgIdx
 	return fldIdx, 0, false, true
 }
 
+func (p *Parser) checkFieldNumber(numTok lexer.Token, numVal int64, msgName string) {
+	if numVal <= 0 {
+		p.semanticErrorAt(numTok, "Field numbers must be positive integers.")
+		if msgName != "" {
+			p.semanticErrorAt(numTok, fmt.Sprintf("Suggested field numbers for %s: 1", msgName))
+		}
+	} else if numVal >= 19000 && numVal <= 19999 {
+		p.file.Errors = append(p.file.Errors, Diagnostic{
+			Path:     p.displayPath(),
+			Line:     0,
+			Col:      0,
+			Message:  "Field numbers 19000 through 19999 are reserved for the protocol buffer library implementation.",
+			Semantic: true,
+		})
+	} else if numVal > 536870911 {
+		p.semanticErrorAt(numTok, "Field numbers cannot be greater than 536870911.")
+		if msgName != "" {
+			p.semanticErrorAt(numTok, fmt.Sprintf("Suggested field numbers for %s: 1", msgName))
+		}
+	}
+}
+
 // parseFieldOptions parses an option bracket list: [opt1 = val1, opt2 = val2]
-func (p *Parser) parseFieldOptions(customJSON *TextSpan, customJSONOpt *TextSpan, customJSONVal *TextSpan, defaultVal *TextSpan, defaultValSpan *TextSpan, defaultOpt *TextSpan, optionsSpan *TextSpan) []uint32 {
+func (p *Parser) parseFieldOptions(customJSON *TextSpan, customJSONOpt *TextSpan, customJSONVal *TextSpan, defaultVal *TextSpan, defaultValSpan *TextSpan, defaultOpt *TextSpan, defaultValKind *OptionValKind, optionsSpan *TextSpan) []uint32 {
 	startTok := p.peek()
 	if !p.matchPunct('[') {
 		return nil
@@ -1250,7 +1301,7 @@ func (p *Parser) parseFieldOptions(customJSON *TextSpan, customJSONOpt *TextSpan
 			break
 		}
 
-		optIdx, isUninterpreted, ok := p.parseFieldOptionItem(customJSON, customJSONOpt, customJSONVal, defaultVal, defaultValSpan, defaultOpt)
+		optIdx, isUninterpreted, ok := p.parseFieldOptionItem(customJSON, customJSONOpt, customJSONVal, defaultVal, defaultValSpan, defaultOpt, defaultValKind)
 		if ok && isUninterpreted {
 			optIndices = append(optIndices, optIdx)
 		}
@@ -1345,7 +1396,7 @@ func (p *Parser) recoverOptionList() {
 	}
 }
 
-func (p *Parser) parseFieldOptionItem(customJSON *TextSpan, customJSONOpt *TextSpan, customJSONVal *TextSpan, defaultVal *TextSpan, defaultValSpan *TextSpan, defaultOpt *TextSpan) (uint32, bool, bool) {
+func (p *Parser) parseFieldOptionItem(customJSON *TextSpan, customJSONOpt *TextSpan, customJSONVal *TextSpan, defaultVal *TextSpan, defaultValSpan *TextSpan, defaultOpt *TextSpan, defaultValKind *OptionValKind) (uint32, bool, bool) {
 	startTok := p.peek()
 	namePartsStart := uint32(len(p.file.OptionNameParts))
 
@@ -1411,10 +1462,17 @@ func (p *Parser) parseFieldOptionItem(customJSON *TextSpan, customJSONOpt *TextS
 		if optNameStr == "default" {
 			*defaultVal = p.normalizeDefaultValue(valNode)
 			if defaultValSpan != nil {
-				*defaultValSpan = valNode.ValSpan
+				if !valNode.ValRawSpan.IsEmpty() {
+					*defaultValSpan = valNode.ValRawSpan
+				} else {
+					*defaultValSpan = valNode.ValSpan
+				}
 			}
 			if defaultOpt != nil {
 				*defaultOpt = TextSpan{Start: startTok.Start, End: p.prevEnd}
+			}
+			if defaultValKind != nil {
+				*defaultValKind = valNode.ValKind
 			}
 			return 0, false, true
 		}
@@ -1437,11 +1495,27 @@ func (p *Parser) parseFieldOptionItem(customJSON *TextSpan, customJSONOpt *TextS
 	return optIdx, true, true
 }
 
-func (p *Parser) parseGroup(parent *MessageNode, label FieldLabel, labelSpan TextSpan, startTok lexer.Token, groupKwTok lexer.Token) (fldIdx uint32, groupMsgIdx uint32, ok bool) {
+func (p *Parser) parseGroup(
+	msgName string,
+	label FieldLabel,
+	labelSpan TextSpan,
+	startTok lexer.Token,
+	groupKwTok lexer.Token,
+	oneofIndex int32,
+	extendee TextSpan,
+	extendeeSpan TextSpan,
+	isExtension bool,
+) (fldIdx uint32, groupMsgIdx uint32, ok bool) {
+	groupNameTok := p.peek()
 	groupNameSpan, okIdent := p.expectIdent("group name")
 	if !okIdent {
 		p.recoverStatement()
 		return 0, 0, false
+	}
+
+	groupNameStr := groupNameSpan.String(p.src)
+	if len(groupNameStr) > 0 && (groupNameStr[0] < 'A' || groupNameStr[0] > 'Z') {
+		p.semanticErrorAt(groupNameTok, "Group names must start with a capital letter.")
 	}
 
 	if !p.expectPunct('=') {
@@ -1458,6 +1532,19 @@ func (p *Parser) parseGroup(parent *MessageNode, label FieldLabel, labelSpan Tex
 	p.next()
 	numVal, _ := strconv.ParseInt(string(p.src[numTok.Start:numTok.Start+numTok.Len]), 0, 32)
 	numSpan := TextSpan{Start: numTok.Start, End: numTok.Start + numTok.Len}
+	if !isExtension {
+		p.checkFieldNumber(numTok, numVal, msgName)
+	}
+
+	var customJSON TextSpan
+	var customJSONOpt TextSpan
+	var customJSONVal TextSpan
+	var defaultVal TextSpan
+	var defaultValSpan TextSpan
+	var defaultOpt TextSpan
+	var defaultValKind OptionValKind
+	var optionsSpan TextSpan
+	fldOptionIndices := p.parseFieldOptions(&customJSON, &customJSONOpt, &customJSONVal, &defaultVal, &defaultValSpan, &defaultOpt, &defaultValKind, &optionsSpan)
 
 	openBraceTok := p.peek()
 	if !p.expectPunct('{') {
@@ -1466,69 +1553,50 @@ func (p *Parser) parseGroup(parent *MessageNode, label FieldLabel, labelSpan Tex
 	}
 	openBraceSpan := TextSpan{Start: openBraceTok.Start, End: openBraceTok.Start + openBraceTok.Len}
 
-	// Create synthetic nested message for group
+	// Create synthetic message for group and parse its full message body.
 	groupMsgIdx = uint32(len(p.file.Messages))
 	p.file.Messages = append(p.file.Messages, MessageNode{
 		Name:          groupNameSpan,
 		OpenBraceSpan: openBraceSpan,
 		IsGroup:       true,
 	})
+	p.parseMessageBody(groupMsgIdx, startTok.Start, openBraceSpan)
 
-	fieldIndices := make([]uint32, 0, 8)
-	nestedMsgIndices := make([]uint32, 0, 4)
-	decls := make([]DeclRef, 0, 8)
-
-	groupMsg := &p.file.Messages[groupMsgIdx]
-
-	closed := false
-	for !p.atEnd() {
-		p.skipIgnored()
-		if p.matchPunct('}') {
-			closed = true
-			break
-		}
-		if p.matchPunct(';') {
-			continue
-		}
-		subFldIdx, subGroupIdx, isSubGroup, subOk := p.parseFieldOrGroup(groupMsg)
-		if subOk {
-			if isSubGroup {
-				nestedMsgIndices = append(nestedMsgIndices, subGroupIdx)
-			}
-			fieldIndices = append(fieldIndices, subFldIdx)
-			decls = append(decls, DeclRef{Kind: DeclField, Index: subFldIdx})
-		}
-	}
-	if !closed {
-		p.errorAt(p.peek(), "expected '}'")
-	}
-
-	groupEnd := p.lastTokenEnd()
-	gm := &p.file.Messages[groupMsgIdx]
-	gm.Span = TextSpan{Start: startTok.Start, End: groupEnd}
-	gm.Fields = p.storeIndices(fieldIndices)
-	gm.NestedMessages = p.storeIndices(nestedMsgIndices)
-	gm.Decls = decls
-
-	// Add group field to parent
-	groupNameStr := groupNameSpan.String(p.src)
+	groupEnd := p.file.Messages[groupMsgIdx].Span.End
 	fieldLowerName := p.internString(strings.ToLower(groupNameStr))
-
 	groupKwSpan := TextSpan{Start: groupKwTok.Start, End: groupKwTok.Start + groupKwTok.Len}
 
-	fldIdx = uint32(len(p.file.Fields))
-	p.file.Fields = append(p.file.Fields, FieldNode{
-		Name:             fieldLowerName,
-		TypeName:         groupNameSpan,
-		Number:           int32(numVal),
-		Label:            label,
-		TypeKind:         TypeGroup,
-		OneofIndex:       -1,
-		Span:             TextSpan{Start: startTok.Start, End: groupEnd},
-		LabelSpan:        labelSpan,
-		GroupKeywordSpan: groupKwSpan,
-		NumberSpan:       numSpan,
-	})
+	node := FieldNode{
+		Name:              fieldLowerName,
+		TypeName:          groupNameSpan,
+		TypeSpan:          groupNameSpan,
+		Number:            int32(numVal),
+		Label:             label,
+		TypeKind:          TypeGroup,
+		OneofIndex:        oneofIndex,
+		Span:              TextSpan{Start: startTok.Start, End: groupEnd},
+		Options:           p.storeIndices(fldOptionIndices),
+		CustomJSONName:    customJSON,
+		DefaultVal:        defaultVal,
+		DefaultValKind:    defaultValKind,
+		Extendee:          extendee,
+		ExtendeeSpan:      extendeeSpan,
+		LabelSpan:         labelSpan,
+		GroupKeywordSpan:  groupKwSpan,
+		NumberSpan:        numSpan,
+		OptionsSpan:       optionsSpan,
+		CustomJSONNameOpt: customJSONOpt,
+		CustomJSONNameVal: customJSONVal,
+		DefaultValSpan:    defaultValSpan,
+		DefaultOpt:        defaultOpt,
+	}
+	if isExtension {
+		fldIdx = uint32(len(p.file.Extensions))
+		p.file.Extensions = append(p.file.Extensions, node)
+	} else {
+		fldIdx = uint32(len(p.file.Fields))
+		p.file.Fields = append(p.file.Fields, node)
+	}
 	return fldIdx, groupMsgIdx, true
 }
 
@@ -1593,7 +1661,8 @@ func (p *Parser) parseMapField(parent *MessageNode, mapTok lexer.Token) (fldIdx 
 	var defaultValSpan TextSpan
 	var optionsSpan TextSpan
 	var defaultOpt TextSpan
-	fldOptionIndices := p.parseFieldOptions(&customJSON, &customJSONOpt, &customJSONVal, &defaultVal, &defaultValSpan, &defaultOpt, &optionsSpan)
+	var defaultValKind OptionValKind
+	fldOptionIndices := p.parseFieldOptions(&customJSON, &customJSONOpt, &customJSONVal, &defaultVal, &defaultValSpan, &defaultOpt, &defaultValKind, &optionsSpan)
 	p.expectPunct(';')
 
 	mapEnd := p.lastTokenEnd()
@@ -1665,17 +1734,17 @@ func (p *Parser) parseMapField(parent *MessageNode, mapTok lexer.Token) (fldIdx 
 	return fldIdx, entryMsgIdx
 }
 
-func (p *Parser) parseOneof(parent *MessageNode, oneofIndex int32, oneofTok lexer.Token) (uint32, []uint32) {
+func (p *Parser) parseOneof(msgName string, oneofIndex int32, oneofTok lexer.Token) (uint32, []uint32, []uint32) {
 	name, ok := p.expectIdent("oneof name")
 	if !ok {
 		p.recoverStatement()
-		return 0, nil
+		return 0, nil, nil
 	}
 
 	openBraceTok := p.peek()
 	if !p.expectPunct('{') {
 		p.recoverStatement()
-		return 0, nil
+		return 0, nil, nil
 	}
 	openBraceSpan := TextSpan{Start: openBraceTok.Start, End: openBraceTok.Start + openBraceTok.Len}
 
@@ -1686,6 +1755,7 @@ func (p *Parser) parseOneof(parent *MessageNode, oneofIndex int32, oneofTok lexe
 	})
 
 	fieldIndices := make([]uint32, 0, 4)
+	var groupMsgIndices []uint32
 	var oneofOptionIndices []uint32
 	decls := make([]DeclRef, 0, 4)
 
@@ -1705,6 +1775,32 @@ func (p *Parser) parseOneof(parent *MessageNode, oneofIndex int32, oneofTok lexe
 			if optIdx, ok := p.parseOption(tok); ok {
 				oneofOptionIndices = append(oneofOptionIndices, optIdx)
 				decls = append(decls, DeclRef{Kind: DeclOption, Index: optIdx})
+			}
+			continue
+		}
+
+		if tok.Kind == lexer.KindIdent {
+			kw := string(p.src[tok.Start : tok.Start+tok.Len])
+			if kw == "optional" || kw == "required" || kw == "repeated" {
+				t1 := p.peekNth(1)
+				t2 := p.peekNth(2)
+				isT1TypeStart := t1.Kind == lexer.KindIdent || (t1.Kind == lexer.KindPunct && t1.Len == 1 && p.src[t1.Start] == '.')
+				isT2Eq := t2.Kind == lexer.KindPunct && t2.Len == 1 && p.src[t2.Start] == '='
+				if isT1TypeStart && !isT2Eq {
+					p.errorAt(tok, "Fields in oneofs must not have labels (required / optional / repeated).")
+					p.next()
+					tok = p.peek()
+				}
+			}
+		}
+
+		groupKwTok := p.peek()
+		if p.matchIdent("group") {
+			fldIdx, groupMsgIdx, grpOk := p.parseGroup(msgName, LabelOptional, TextSpan{}, tok, groupKwTok, oneofIndex, TextSpan{}, TextSpan{}, false)
+			if grpOk {
+				fieldIndices = append(fieldIndices, fldIdx)
+				groupMsgIndices = append(groupMsgIndices, groupMsgIdx)
+				decls = append(decls, DeclRef{Kind: DeclField, Index: fldIdx})
 			}
 			continue
 		}
@@ -1736,6 +1832,7 @@ func (p *Parser) parseOneof(parent *MessageNode, oneofIndex int32, oneofTok lexe
 		p.next()
 		numVal, _ := strconv.ParseInt(string(p.src[numTok.Start:numTok.Start+numTok.Len]), 0, 32)
 		numSpan := TextSpan{Start: numTok.Start, End: numTok.Start + numTok.Len}
+		p.checkFieldNumber(numTok, numVal, msgName)
 
 		var customJSON TextSpan
 		var customJSONOpt TextSpan
@@ -1744,7 +1841,8 @@ func (p *Parser) parseOneof(parent *MessageNode, oneofIndex int32, oneofTok lexe
 		var defaultValSpan TextSpan
 		var optionsSpan TextSpan
 		var defaultOpt TextSpan
-		fldOptionIndices := p.parseFieldOptions(&customJSON, &customJSONOpt, &customJSONVal, &defaultVal, &defaultValSpan, &defaultOpt, &optionsSpan)
+		var defaultValKind OptionValKind
+		fldOptionIndices := p.parseFieldOptions(&customJSON, &customJSONOpt, &customJSONVal, &defaultVal, &defaultValSpan, &defaultOpt, &defaultValKind, &optionsSpan)
 		p.expectPunct(';')
 
 		typeKind := resolvePrimitiveType(typeSpan.String(p.src))
@@ -1762,6 +1860,7 @@ func (p *Parser) parseOneof(parent *MessageNode, oneofIndex int32, oneofTok lexe
 			Options:           p.storeIndices(fldOptionIndices),
 			CustomJSONName:    customJSON,
 			DefaultVal:        defaultVal,
+			DefaultValKind:    defaultValKind,
 			NumberSpan:        numSpan,
 			OptionsSpan:       optionsSpan,
 			CustomJSONNameOpt: customJSONOpt,
@@ -1781,7 +1880,7 @@ func (p *Parser) parseOneof(parent *MessageNode, oneofIndex int32, oneofTok lexe
 	oo.Options = p.storeIndices(oneofOptionIndices)
 	oo.Decls = decls
 
-	return ooIdx, fieldIndices
+	return ooIdx, fieldIndices, groupMsgIndices
 }
 
 func (p *Parser) parseExtensions(stmtStartTok lexer.Token, extRangeIndices *[]uint32) uint32 {
@@ -1819,7 +1918,7 @@ func (p *Parser) parseExtensions(stmtStartTok lexer.Token, extRangeIndices *[]ui
 
 		var dummyJSON, dummyJSONOpt, dummyJSONVal, dummyDef, dummyDefSpan TextSpan
 		var optSpan TextSpan
-		optIndices := p.parseFieldOptions(&dummyJSON, &dummyJSONOpt, &dummyJSONVal, &dummyDef, &dummyDefSpan, nil, &optSpan)
+		optIndices := p.parseFieldOptions(&dummyJSON, &dummyJSONOpt, &dummyJSONVal, &dummyDef, &dummyDefSpan, nil, nil, &optSpan)
 
 		erEnd := startSpan.End
 		if !endSpan.IsEmpty() {
@@ -2040,7 +2139,7 @@ func (p *Parser) parseEnum(parent *MessageNode, enumTok lexer.Token) (uint32, bo
 
 		var dummyJSON, dummyJSONOpt, dummyJSONVal, dummyDef, dummyDefSpan TextSpan
 		var evOptionsSpan TextSpan
-		evOptIndices := p.parseFieldOptions(&dummyJSON, &dummyJSONOpt, &dummyJSONVal, &dummyDef, &dummyDefSpan, nil, &evOptionsSpan)
+		evOptIndices := p.parseFieldOptions(&dummyJSON, &dummyJSONOpt, &dummyJSONVal, &dummyDef, &dummyDefSpan, nil, nil, &evOptionsSpan)
 		p.expectPunct(';')
 
 		vIdx := uint32(len(p.file.EnumValues))
@@ -2244,22 +2343,23 @@ func (p *Parser) parseMethod(rpcTok lexer.Token) uint32 {
 	return mIdx
 }
 
-func (p *Parser) parseExtend(parent *MessageNode, extendTok lexer.Token) (uint32, []uint32) {
+func (p *Parser) parseExtend(_ bool, extendTok lexer.Token) (uint32, []uint32, []uint32) {
 	extendeeSpan, extendeeSrcSpan := p.parseFullIdentWithSpan()
 	if extendeeSpan.IsEmpty() {
 		p.errorAt(p.peek(), "expected extendee type name")
 		p.recoverStatement()
-		return 0, nil
+		return 0, nil, nil
 	}
 
 	openBraceTok := p.peek()
 	if !p.expectPunct('{') {
 		p.recoverStatement()
-		return 0, nil
+		return 0, nil, nil
 	}
 	openBraceSpan := TextSpan{Start: openBraceTok.Start, End: openBraceTok.Start + openBraceTok.Len}
 
 	extIndices := make([]uint32, 0, 8)
+	var groupMsgIndices []uint32
 
 	closed := false
 	for !p.atEnd() {
@@ -2272,7 +2372,7 @@ func (p *Parser) parseExtend(parent *MessageNode, extendTok lexer.Token) (uint32
 			continue
 		}
 
-		// Field in extend
+		// Field or group in extend
 		fldStart := p.peek()
 		label := LabelOptional
 		var labelSpan TextSpan
@@ -2289,6 +2389,18 @@ func (p *Parser) parseExtend(parent *MessageNode, extendTok lexer.Token) (uint32
 		} else if p.matchIdent("repeated") {
 			label = LabelRepeated
 			labelSpan = TextSpan{Start: fldStart.Start, End: fldStart.Start + fldStart.Len}
+		} else if p.file.Syntax == SyntaxProto2 || p.file.Syntax == SyntaxUnspecified {
+			p.errorAt(fldStart, "Expected \"required\", \"optional\", or \"repeated\".")
+		}
+
+		groupKwTok := p.peek()
+		if p.matchIdent("group") {
+			fldIdx, groupMsgIdx, grpOk := p.parseGroup("", label, labelSpan, fldStart, groupKwTok, -1, extendeeSpan, extendeeSrcSpan, true)
+			if grpOk {
+				extIndices = append(extIndices, fldIdx)
+				groupMsgIndices = append(groupMsgIndices, groupMsgIdx)
+			}
+			continue
 		}
 
 		typeSpan, typeSrcSpan := p.parseFullIdentWithSpan()
@@ -2315,7 +2427,8 @@ func (p *Parser) parseExtend(parent *MessageNode, extendTok lexer.Token) (uint32
 		var defValSpan TextSpan
 		var optionsSpan TextSpan
 		var defaultOpt TextSpan
-		fldOptionIndices := p.parseFieldOptions(&customJSON, &customJSONOpt, &customJSONVal, &defVal, &defValSpan, &defaultOpt, &optionsSpan)
+		var defaultValKind OptionValKind
+		fldOptionIndices := p.parseFieldOptions(&customJSON, &customJSONOpt, &customJSONVal, &defVal, &defValSpan, &defaultOpt, &defaultValKind, &optionsSpan)
 		p.expectPunct(';')
 
 		typeKind := resolvePrimitiveType(typeSpan.String(p.src))
@@ -2334,6 +2447,7 @@ func (p *Parser) parseExtend(parent *MessageNode, extendTok lexer.Token) (uint32
 			Options:           p.storeIndices(fldOptionIndices),
 			CustomJSONName:    customJSON,
 			DefaultVal:        defVal,
+			DefaultValKind:    defaultValKind,
 			Extendee:          extendeeSpan,
 			ExtendeeSpan:      extendeeSrcSpan,
 			LabelSpan:         labelSpan,
@@ -2360,7 +2474,7 @@ func (p *Parser) parseExtend(parent *MessageNode, extendTok lexer.Token) (uint32
 		FieldIndices:  p.storeIndices(extIndices),
 	})
 
-	return extBlockIdx, extIndices
+	return extBlockIdx, extIndices, groupMsgIndices
 }
 
 // unescapeString strips quotes and resolves escape sequences.
@@ -2498,18 +2612,14 @@ func resolvePrimitiveType(typeName string) FieldTypeKind {
 	}
 }
 
-// postProcess performs type resolution, map entry desugaring, and proto3 optional oneof creation.
+// postProcess creates proto3 optional synthetic oneofs.
 func (p *Parser) postProcess() {
-	// 1. Process proto3 optional synthetic oneofs
 	if p.file.Syntax == SyntaxProto3 {
 		for i := range p.file.Messages {
 			msg := &p.file.Messages[i]
 			p.processProto3Optional(msg)
 		}
 	}
-
-	// 2. Resolve symbol types within the file
-	p.resolveSymbols()
 }
 
 func (p *Parser) processProto3Optional(msg *MessageNode) {
@@ -2540,7 +2650,10 @@ func (p *Parser) processProto3Optional(msg *MessageNode) {
 		}
 
 		fName := fld.Name.String(p.src)
-		ooName := "_" + fName
+		ooName := fName
+		if !strings.HasPrefix(ooName, "_") {
+			ooName = "_" + ooName
+		}
 		for {
 			if _, exists := usedNames[ooName]; !exists {
 				usedNames[ooName] = struct{}{}
@@ -2561,180 +2674,4 @@ func (p *Parser) processProto3Optional(msg *MessageNode) {
 	}
 
 	msg.Oneofs = p.storeIndices(oneofs)
-}
-
-type symbolEntry struct {
-	fqn    string
-	isEnum bool
-}
-
-func (p *Parser) resolveSymbols() {
-	pkg := p.file.Package.String(p.src)
-	var pkgPrefix string
-	if pkg != "" {
-		pkgPrefix = "." + pkg + "."
-	} else {
-		pkgPrefix = "."
-	}
-
-	// Symbol map: FQN -> symbolEntry
-	symbols := make(map[string]symbolEntry)
-
-	// Index top-level enums
-	for i := p.file.TopLevelEnums.Start; i < p.file.TopLevelEnums.End(); i++ {
-		ei := p.file.ChildIndices[i]
-		en := &p.file.Enums[ei]
-		eName := en.Name.String(p.src)
-		fqn := pkgPrefix + eName
-		symbols[fqn] = symbolEntry{fqn: fqn, isEnum: true}
-	}
-
-	// Index messages and nested types recursively
-	var indexMessage func(m *MessageNode, prefix string)
-	indexMessage = func(m *MessageNode, prefix string) {
-		mName := m.Name.String(p.src)
-		mFqn := prefix + mName
-		symbols[mFqn] = symbolEntry{fqn: mFqn, isEnum: false}
-
-		subPrefix := mFqn + "."
-		for i := m.NestedEnums.Start; i < m.NestedEnums.End(); i++ {
-			ei := p.file.ChildIndices[i]
-			en := &p.file.Enums[ei]
-			eName := en.Name.String(p.src)
-			symbols[subPrefix+eName] = symbolEntry{fqn: subPrefix + eName, isEnum: true}
-		}
-		for i := m.NestedMessages.Start; i < m.NestedMessages.End(); i++ {
-			mi := p.file.ChildIndices[i]
-			sub := &p.file.Messages[mi]
-			indexMessage(sub, subPrefix)
-		}
-	}
-
-	for i := p.file.TopLevelMessages.Start; i < p.file.TopLevelMessages.End(); i++ {
-		mi := p.file.ChildIndices[i]
-		indexMessage(&p.file.Messages[mi], pkgPrefix)
-	}
-
-	// Now resolve fields in each message
-	var resolveMessageFields func(m *MessageNode, enclosingPrefix string)
-	resolveMessageFields = func(m *MessageNode, enclosingPrefix string) {
-		mFqn := enclosingPrefix + m.Name.String(p.src)
-		for i := m.Fields.Start; i < m.Fields.End(); i++ {
-			fi := p.file.ChildIndices[i]
-			fld := &p.file.Fields[fi]
-			if fld.TypeKind == TypeUnresolved {
-				p.resolveFieldType(fld, mFqn, pkgPrefix, symbols)
-			}
-		}
-		for i := m.NestedMessages.Start; i < m.NestedMessages.End(); i++ {
-			mi := p.file.ChildIndices[i]
-			resolveMessageFields(&p.file.Messages[mi], mFqn+".")
-		}
-	}
-
-	for i := p.file.TopLevelMessages.Start; i < p.file.TopLevelMessages.End(); i++ {
-		mi := p.file.ChildIndices[i]
-		resolveMessageFields(&p.file.Messages[mi], pkgPrefix)
-	}
-
-	// Resolve extensions
-	for i := range p.file.Extensions {
-		fld := &p.file.Extensions[i]
-		if fld.TypeKind == TypeUnresolved {
-			p.resolveFieldType(fld, pkgPrefix, pkgPrefix, symbols)
-		}
-		// Resolve extendee name to FQN if in this file
-		extName := fld.Extendee.String(p.src)
-		if !strings.HasPrefix(extName, ".") {
-			cand := pkgPrefix + extName
-			if _, ok := symbols[cand]; ok {
-				fld.Extendee = p.internString(cand)
-			}
-		}
-	}
-
-	// 4. Resolve service method input/output types
-	for i := range p.file.Methods {
-		m := &p.file.Methods[i]
-		m.InputType = p.resolveTypeName(m.InputType, pkgPrefix, symbols)
-		m.OutputType = p.resolveTypeName(m.OutputType, pkgPrefix, symbols)
-	}
-}
-
-func (p *Parser) resolveTypeName(typeSpan TextSpan, pkgPrefix string, symbols map[string]symbolEntry) TextSpan {
-	name := typeSpan.String(p.src)
-	if strings.HasPrefix(name, ".") {
-		return typeSpan
-	}
-	candidate := pkgPrefix + name
-	if _, ok := symbols[candidate]; ok {
-		return p.internString(candidate)
-	}
-	candidate = "." + name
-	if _, ok := symbols[candidate]; ok {
-		return p.internString(candidate)
-	}
-	return typeSpan
-}
-
-func (p *Parser) resolveFieldType(fld *FieldNode, currentScope, pkgPrefix string, symbols map[string]symbolEntry) {
-	typeName := fld.TypeName.String(p.src)
-	if strings.HasPrefix(typeName, ".") {
-		if sym, ok := symbols[typeName]; ok {
-			if sym.isEnum {
-				fld.TypeKind = TypeEnum
-			} else {
-				fld.TypeKind = TypeMessage
-			}
-		} else {
-			fld.TypeKind = TypeMessage
-		}
-		return
-	}
-
-	// Search scopes from innermost to outermost
-	scope := currentScope
-	for {
-		candidate := scope + "." + typeName
-		if sym, ok := symbols[candidate]; ok {
-			if sym.isEnum {
-				fld.TypeKind = TypeEnum
-			} else {
-				fld.TypeKind = TypeMessage
-			}
-			fld.TypeName = p.internString(candidate)
-			return
-		}
-		lastDot := strings.LastIndex(scope, ".")
-		if lastDot <= 0 {
-			break
-		}
-		scope = scope[:lastDot]
-	}
-
-	// Scope 2: package scope
-	candidate := pkgPrefix + typeName
-	if sym, ok := symbols[candidate]; ok {
-		if sym.isEnum {
-			fld.TypeKind = TypeEnum
-		} else {
-			fld.TypeKind = TypeMessage
-		}
-		fld.TypeName = p.internString(candidate)
-		return
-	}
-
-	// Scope 3: root scope
-	candidate = "." + typeName
-	if sym, ok := symbols[candidate]; ok {
-		if sym.isEnum {
-			fld.TypeKind = TypeEnum
-		} else {
-			fld.TypeKind = TypeMessage
-		}
-		fld.TypeName = p.internString(candidate)
-		return
-	}
-
-	// Unresolved in this file: keep TypeUnresolved and raw TypeName so linker resolves across files
 }
