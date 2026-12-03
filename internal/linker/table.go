@@ -235,12 +235,10 @@ func (t *SymbolTable) indexFileSymbols(fileID uint32, f *parser.ASTFile) {
 		t.indexEnum(fileID, f, enumIdx, pkg, NoParent)
 	}
 
-	features := fileFeatures(f)
-
 	// Top-level Messages
 	for i := f.TopLevelMessages.Start; i < f.TopLevelMessages.End(); i++ {
 		msgIdx := f.ChildIndices[i]
-		t.indexMessage(fileID, f, msgIdx, pkg, NoParent, features)
+		t.indexMessage(fileID, f, msgIdx, pkg, NoParent)
 	}
 
 	// Top-level Extensions
@@ -249,7 +247,6 @@ func (t *SymbolTable) indexFileSymbols(fileID uint32, f *parser.ASTFile) {
 		extName := ext.Name.String(f.Src)
 		extFullName := joinScope(pkg, extName)
 		symID := t.addSymbol(SymExtension, fileID, NoParent, extName, extFullName, ei)
-		_, t.Symbols[symID].IsPacked = fieldEncoding(f, ext, features, false)
 		t.Symbols[symID].TagNumber = ext.Number
 		t.Symbols[symID].TypeKind = ext.TypeKind
 		t.Symbols[symID].TypeName = ext.TypeName.String(f.Src)
@@ -305,9 +302,8 @@ func (t *SymbolTable) indexEnum(fileID uint32, f *parser.ASTFile, enumIdx uint32
 	}
 }
 
-func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint32, parentScope string, parentSymID uint32, inherited fieldFeatures) {
+func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint32, parentScope string, parentSymID uint32) {
 	m := &f.Messages[msgIdx]
-	features := applyFeatures(f, children(f, m.Options), inherited)
 	mName := m.Name.String(f.Src)
 	mFullName := joinScope(parentScope, mName)
 	canonicalMsg := "." + mFullName
@@ -328,8 +324,6 @@ func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint
 		t.Symbols[fldSymID].TypeKind = fld.TypeKind
 		t.Symbols[fldSymID].TypeName = fld.TypeName.String(f.Src)
 		t.Symbols[fldSymID].Label = fld.Label
-		implicit, packed := fieldEncoding(f, fld, features, m.IsMapEntry)
-		t.Symbols[fldSymID].IsPacked = packed
 
 		t.MessageFields[canonicalMsg][fldName] = FieldInfo{
 			Name:      fldName,
@@ -337,8 +331,6 @@ func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint
 			TypeKind:  fld.TypeKind,
 			TypeName:  fld.TypeName.String(f.Src),
 			Label:     fld.Label,
-			IsPacked:  packed,
-			Implicit:  implicit,
 		}
 	}
 
@@ -351,7 +343,7 @@ func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint
 	// Index nested messages
 	for nmi := m.NestedMessages.Start; nmi < m.NestedMessages.End(); nmi++ {
 		subMsgIdx := f.ChildIndices[nmi]
-		t.indexMessage(fileID, f, subMsgIdx, mFullName, msgSymID, features)
+		t.indexMessage(fileID, f, subMsgIdx, mFullName, msgSymID)
 	}
 
 	// Index nested extensions
@@ -361,7 +353,6 @@ func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint
 		extName := ext.Name.String(f.Src)
 		extFullName := joinScope(mFullName, extName)
 		extSymID := t.addSymbol(SymExtension, fileID, msgSymID, extName, extFullName, extIdx)
-		_, t.Symbols[extSymID].IsPacked = fieldEncoding(f, ext, features, false)
 		t.Symbols[extSymID].TagNumber = ext.Number
 		t.Symbols[extSymID].TypeKind = ext.TypeKind
 		t.Symbols[extSymID].TypeName = ext.TypeName.String(f.Src)

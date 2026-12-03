@@ -134,3 +134,44 @@ enum Feature {
 		})
 	}
 }
+
+func TestOptionLeadingDotImportedEnumEncodesLikeProtoc(t *testing.T) {
+	t.Parallel()
+	resolver := MemResolver{
+		"other.proto": []byte(`syntax = "proto3";
+package other;
+enum Color { COLOR_UNSPECIFIED = 0; COLOR_RED = 1; }
+`),
+		"main.proto": []byte(`syntax = "proto3";
+package main;
+import "google/protobuf/descriptor.proto";
+import "other.proto";
+message Flag {
+  .other.Color c = 1;
+  repeated .other.Color cs = 2;
+}
+extend google.protobuf.EnumValueOptions {
+  Flag flag = 50000;
+  repeated .other.Color ext_cs = 50001;
+}
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  FEATURE_A = 1 [(flag) = {c: COLOR_UNSPECIFIED, cs: [COLOR_UNSPECIFIED, COLOR_RED]}, (ext_cs) = COLOR_UNSPECIFIED, (ext_cs) = COLOR_RED];
+}
+`),
+	}
+	result, err := Compile(t.Context(), []string{"main.proto"}, WithResolverOnly(resolver), WithStandardImports(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := result.DescriptorSet().File[0]
+	raw, err := proto.Marshal(file.EnumType[0].Value[1].Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// tag 50000: {2: [0, 1]} = 82 b5 18 04 12 02 00 01; tag 50001: [0, 1] = 8a b5 18 02 00 01
+	const want = "82b51804120200018ab518020001"
+	if got := hex.EncodeToString(raw); got != want {
+		t.Errorf("options = %s, want %s", got, want)
+	}
+}

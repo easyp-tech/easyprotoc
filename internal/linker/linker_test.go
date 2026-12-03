@@ -174,12 +174,15 @@ message Box {
   repeated other.Item items = 2;
   other.Kind kind = 3;
   repeated other.Kind kinds = 4;
+  .other.Kind fqn_kind = 5;
+  repeated .other.Kind fqn_kinds = 6;
   extensions 100 to 199;
 }
 
 extend Box {
   repeated other.Item ext_items = 100;
   repeated other.Kind ext_kinds = 101;
+  repeated .other.Kind ext_fqn_kinds = 102;
 }
 `)
 	files := []*parser.ASTFile{fOther, fMain}
@@ -195,6 +198,8 @@ extend Box {
 		{"items", false, false},
 		{"kind", true, false},
 		{"kinds", false, true},
+		{"fqn_kind", true, false},
+		{"fqn_kinds", false, true},
 	}
 	for _, tc := range cases {
 		info := fields[tc.name]
@@ -206,7 +211,7 @@ extend Box {
 			t.Errorf("field symbol %s: packed=%v kind=%v, want packed=%v kind=%v", tc.name, sym.IsPacked, sym.TypeKind, tc.packed, info.TypeKind)
 		}
 	}
-	for name, packed := range map[string]bool{"main.ext_items": false, "main.ext_kinds": true} {
+	for name, packed := range map[string]bool{"main.ext_items": false, "main.ext_kinds": true, "main.ext_fqn_kinds": true} {
 		if sym := table.Symbols[table.ByName[name]]; sym.IsPacked != packed {
 			t.Errorf("extension %s: packed=%v, want %v", name, sym.IsPacked, packed)
 		}
