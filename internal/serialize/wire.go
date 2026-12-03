@@ -1,6 +1,8 @@
 package serialize
 
 import (
+	"strconv"
+
 	"github.com/easyp-tech/easyprotoc/parser"
 )
 
@@ -18,10 +20,16 @@ func NewWireSerializer() *WireSerializer {
 	}
 }
 
-// A bytes default is C-escaped in FieldDescriptorProto. String defaults
-// retain their decoded text.
+// A bytes default is C-escaped in FieldDescriptorProto. Float defaults use
+// 32-bit shortest notation to match protoc's SimpleFtoa. String defaults retain
+// their decoded text.
 func fieldDefaultBytes(file *parser.ASTFile, field *parser.FieldNode) []byte {
 	value := field.DefaultVal.Bytes(file.Src)
+	if field.TypeKind == parser.TypeFloat && (field.DefaultValKind == parser.OptionValFloat || field.DefaultValKind == parser.OptionValInt) {
+		if f, err := strconv.ParseFloat(string(value), 32); err == nil {
+			return []byte(strconv.FormatFloat(f, 'g', -1, 32))
+		}
+	}
 	if field.TypeKind != parser.TypeBytes {
 		return value
 	}
@@ -133,6 +141,28 @@ func boolFieldLen(fieldNum uint32, v bool) int {
 
 func explicitBoolFieldLen(fieldNum uint32) int {
 	return tagLen(fieldNum) + 1
+}
+
+func explicitStringFieldLen(fieldNum uint32, s string) int {
+	return tagLen(fieldNum) + varintLen(uint64(len(s))) + len(s)
+}
+
+func explicitBytesFieldLen(fieldNum uint32, b []byte) int {
+	return tagLen(fieldNum) + varintLen(uint64(len(b))) + len(b)
+}
+
+func writeExplicitStringField(buf []byte, pos int, fieldNum uint32, s string) int {
+	pos = writeTag(buf, pos, fieldNum, 2)
+	pos = writeVarint(buf, pos, uint64(len(s)))
+	copy(buf[pos:], s)
+	return pos + len(s)
+}
+
+func writeExplicitBytesField(buf []byte, pos int, fieldNum uint32, b []byte) int {
+	pos = writeTag(buf, pos, fieldNum, 2)
+	pos = writeVarint(buf, pos, uint64(len(b)))
+	copy(buf[pos:], b)
+	return pos + len(b)
 }
 
 func writeStringField(buf []byte, pos int, fieldNum uint32, s string) int {
@@ -400,11 +430,11 @@ func (s *WireSerializer) computeFieldSize(f *parser.ASTFile, fld *parser.FieldNo
 	}
 
 	// Tag 10: json_name
-	if !fld.CustomJSONName.IsEmpty() {
-		total += bytesFieldLen(10, fld.CustomJSONName.Bytes(f.Src))
+	if !fld.CustomJSONNameOpt.IsEmpty() || !fld.CustomJSONName.IsEmpty() {
+		total += explicitBytesFieldLen(10, fld.CustomJSONName.Bytes(f.Src))
 	} else {
 		defJSON := parser.JSONName(fld.Name.String(f.Src))
-		total += stringFieldLen(10, defJSON)
+		total += explicitStringFieldLen(10, defJSON)
 	}
 
 	// Tag 17: proto3_optional
@@ -760,6 +790,9 @@ func (s *WireSerializer) computeEnumValueOptionsSize(f *parser.ASTFile, ev *pars
 			total += explicitBoolFieldLen(1)
 		case "debug_redact":
 			total += explicitBoolFieldLen(3)
+		case "feature_support":
+			fsSize := s.computeFeatureSupportSize(f, opt)
+			total += tagLen(4) + varintLen(uint64(fsSize)) + int(fsSize)
 		}
 	}
 	return uint32(total)
@@ -1025,11 +1058,11 @@ func (s *WireSerializer) writeFieldDescriptorProto(buf []byte, pos int, f *parse
 	}
 
 	// Tag 10: json_name
-	if !fld.CustomJSONName.IsEmpty() {
-		pos = writeBytesField(buf, pos, 10, fld.CustomJSONName.Bytes(f.Src))
+	if !fld.CustomJSONNameOpt.IsEmpty() || !fld.CustomJSONName.IsEmpty() {
+		pos = writeExplicitBytesField(buf, pos, 10, fld.CustomJSONName.Bytes(f.Src))
 	} else {
 		defJSON := parser.JSONName(fld.Name.String(f.Src))
-		pos = writeStringField(buf, pos, 10, defJSON)
+		pos = writeExplicitStringField(buf, pos, 10, defJSON)
 	}
 
 	// Tag 17: proto3_optional
@@ -1427,6 +1460,11 @@ func (s *WireSerializer) writeEnumValueOptions(buf []byte, pos int, f *parser.AS
 			pos = writeExplicitBoolField(buf, pos, 1, isBoolTrue(opt, f.Src))
 		case "debug_redact":
 			pos = writeExplicitBoolField(buf, pos, 3, isBoolTrue(opt, f.Src))
+		case "feature_support":
+			fsSize := s.computeFeatureSupportSize(f, opt)
+			pos = writeTag(buf, pos, 4, 2)
+			pos = writeVarint(buf, pos, uint64(fsSize))
+			pos = s.writeFeatureSupport(buf, pos, f, opt)
 		}
 	}
 	if len(ev.CustomOptionsWire) > 0 {

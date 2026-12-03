@@ -630,8 +630,8 @@ func encodeScalarOrEnum(buf *[]byte, tag int32, typeKind parser.FieldTypeKind, t
 				fval = float32(math.Inf(1))
 			case "-inf", "-infinity":
 				fval = float32(math.Inf(-1))
-			case "nan":
-				fval = float32(math.NaN())
+			case "nan", "-nan":
+				fval = math.Float32frombits(0x7fc00000)
 			}
 		}
 		*buf = appendTag(*buf, uint32(tag), 5)
@@ -653,8 +653,8 @@ func encodeScalarOrEnum(buf *[]byte, tag int32, typeKind parser.FieldTypeKind, t
 				dval = math.Inf(1)
 			case "-inf", "-infinity":
 				dval = math.Inf(-1)
-			case "nan":
-				dval = math.NaN()
+			case "nan", "-nan":
+				dval = math.Float64frombits(0x7ff8000000000000)
 			}
 		}
 		*buf = appendTag(*buf, uint32(tag), 1)
