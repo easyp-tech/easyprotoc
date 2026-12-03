@@ -238,7 +238,8 @@ func evaluateNodeOptions(table *linker.SymbolTable, fileID uint32, f *parser.AST
 
 	for _, tag := range tags {
 		grp := groups[tag]
-		if grp.sym.TypeKind == parser.TypeMessage {
+		if grp.sym.TypeKind == parser.TypeMessage || grp.sym.TypeKind == parser.TypeGroup {
+			isGroup := grp.sym.TypeKind == parser.TypeGroup
 			if grp.sym.Label == parser.LabelRepeated {
 				for _, as := range grp.assignments {
 					if as.val.ValKind == parser.OptionValList {
@@ -252,9 +253,7 @@ func evaluateNodeOptions(table *linker.SymbolTable, fileID uint32, f *parser.AST
 									elemAssignments = append(elemAssignments, assignment{nameParts: subParts, val: sub})
 								}
 								msgBytes := encodeMessage(table, fileID, f, scope, grp.sym.TypeName, elemAssignments)
-								out = appendTag(out, uint32(tag), 2)
-								out = appendVarint(out, uint64(len(msgBytes)))
-								out = append(out, msgBytes...)
+								out = appendSubMessage(out, tag, isGroup, false, msgBytes)
 							}
 						}
 					} else if as.val.ValKind == parser.OptionValAggregate {
@@ -265,13 +264,11 @@ func evaluateNodeOptions(table *linker.SymbolTable, fileID uint32, f *parser.AST
 							elemAssignments = append(elemAssignments, assignment{nameParts: subParts, val: sub})
 						}
 						msgBytes := encodeMessage(table, fileID, f, scope, grp.sym.TypeName, elemAssignments)
-						out = appendTag(out, uint32(tag), 2)
-						out = appendVarint(out, uint64(len(msgBytes)))
-						out = append(out, msgBytes...)
+						out = appendSubMessage(out, tag, isGroup, false, msgBytes)
 					}
 				}
 			} else {
-				// Message extension: collect all sub-assignments and encode message
+				// Message or group extension: collect all sub-assignments and encode message
 				var subAssignments []assignment
 				for _, as := range grp.assignments {
 					if len(as.nameParts) > 1 {
@@ -287,9 +284,7 @@ func evaluateNodeOptions(table *linker.SymbolTable, fileID uint32, f *parser.AST
 					}
 				}
 				msgBytes := encodeMessage(table, fileID, f, scope, grp.sym.TypeName, subAssignments)
-				out = appendTag(out, uint32(tag), 2)
-				out = appendVarint(out, uint64(len(msgBytes)))
-				out = append(out, msgBytes...)
+				out = appendSubMessage(out, tag, isGroup, false, msgBytes)
 			}
 		} else {
 			info := linker.FieldInfo{TagNumber: tag, TypeKind: grp.sym.TypeKind, TypeName: grp.sym.TypeName, IsPacked: grp.sym.IsPacked}
@@ -300,9 +295,78 @@ func evaluateNodeOptions(table *linker.SymbolTable, fileID uint32, f *parser.AST
 	return out
 }
 
+func appendSubMessage(buf []byte, tag int32, isGroup bool, isMessageSetItem bool, subBytes []byte) []byte {
+	if isMessageSetItem {
+		buf = appendTag(buf, 1, 3)
+		buf = appendTag(buf, 2, 0)
+		buf = appendVarint(buf, uint64(tag))
+		buf = appendBytesField(buf, 3, subBytes)
+		return appendTag(buf, 1, 4)
+	}
+	if isGroup {
+		buf = appendTag(buf, uint32(tag), 3)
+		buf = append(buf, subBytes...)
+		return appendTag(buf, uint32(tag), 4)
+	}
+	buf = appendTag(buf, uint32(tag), 2)
+	buf = appendVarint(buf, uint64(len(subBytes)))
+	return append(buf, subBytes...)
+}
+
+func isMessageSet(table *linker.SymbolTable, msgTypeName string) bool {
+	if symID, ok := table.ByName[strings.TrimPrefix(msgTypeName, ".")]; ok {
+		sym := &table.Symbols[symID]
+		if sym.Kind == linker.SymMessage {
+			return table.Files[sym.FileID].Messages[sym.NodeIndex].IsMessageSet
+		}
+	}
+	return false
+}
+
 func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, scope string, msgTypeName string, assignments []assignment) []byte {
 	if len(assignments) == 0 {
 		return nil
+	}
+
+	// google.protobuf.Any expanded textproto form: [type.googleapis.com/pkg.Msg] { ... }
+	if msgTypeName == ".google.protobuf.Any" {
+		for _, as := range assignments {
+			if len(as.nameParts) == 0 || !as.nameParts[0].IsExtension {
+				continue
+			}
+			typeURL := as.nameParts[0].Name.String(f.Src)
+			slash := strings.LastIndexByte(typeURL, '/')
+			if slash < 0 {
+				continue
+			}
+			targetName := typeURL[slash+1:]
+			sym, ok := table.ResolveSymbol(fileID, "", "."+strings.TrimPrefix(targetName, "."))
+			if !ok {
+				sym, ok = table.ResolveSymbol(fileID, scope, targetName)
+			}
+			if !ok || sym.Kind != linker.SymMessage {
+				continue
+			}
+			var subAssignments []assignment
+			if len(as.nameParts) > 1 {
+				subAssignments = append(subAssignments, assignment{nameParts: as.nameParts[1:], val: as.val})
+			} else if as.val.ValKind == parser.OptionValAggregate {
+				for si := as.val.SubOptions.Start; si < as.val.SubOptions.End(); si++ {
+					sub := &f.Options[f.ChildIndices[si]]
+					subParts := f.OptionNameParts[sub.NameParts.Start:sub.NameParts.End()]
+					subAssignments = append(subAssignments, assignment{nameParts: subParts, val: sub})
+				}
+			}
+			valBytes := encodeMessage(table, fileID, f, scope, "."+sym.FullName, subAssignments)
+			var anyBuf []byte
+			if len(typeURL) > 0 {
+				anyBuf = appendBytesField(anyBuf, 1, []byte(typeURL))
+			}
+			if len(valBytes) > 0 {
+				anyBuf = appendBytesField(anyBuf, 2, valBytes)
+			}
+			return anyBuf
+		}
 	}
 
 	// Group assignments by field tag within the message
@@ -313,6 +377,7 @@ func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, 
 
 	groups := make(map[int32]*fieldGroup)
 	tags := make([]int32, 0, 8)
+	msgSet := isMessageSet(table, msgTypeName)
 
 	for _, as := range assignments {
 		if len(as.nameParts) == 0 {
@@ -368,11 +433,12 @@ func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, 
 	var msgBuf []byte
 	for _, tag := range tags {
 		grp := groups[tag]
-		if grp.info.TypeKind == parser.TypeMessage {
+		if grp.info.TypeKind == parser.TypeMessage || grp.info.TypeKind == parser.TypeGroup {
+			isGroup := grp.info.TypeKind == parser.TypeGroup
 			if grp.info.Label == parser.LabelRepeated {
 				for _, as := range grp.assignments {
 					if as.val.ValKind == parser.OptionValList {
-						// Repeated submessages: [ { ... }, { ... } ]
+						// Repeated submessages or groups: [ { ... }, { ... } ]
 						for ei := as.val.SubOptions.Start; ei < as.val.SubOptions.End(); ei++ {
 							elem := &f.Options[f.ChildIndices[ei]]
 							if elem.ValKind == parser.OptionValAggregate {
@@ -383,9 +449,7 @@ func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, 
 									elemAssignments = append(elemAssignments, assignment{nameParts: subParts, val: sub})
 								}
 								subBytes := encodeMessage(table, fileID, f, scope, grp.info.TypeName, elemAssignments)
-								msgBuf = appendTag(msgBuf, uint32(tag), 2)
-								msgBuf = appendVarint(msgBuf, uint64(len(subBytes)))
-								msgBuf = append(msgBuf, subBytes...)
+								msgBuf = appendSubMessage(msgBuf, tag, isGroup, false, subBytes)
 							}
 						}
 					} else if as.val.ValKind == parser.OptionValAggregate {
@@ -396,13 +460,11 @@ func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, 
 							elemAssignments = append(elemAssignments, assignment{nameParts: subParts, val: sub})
 						}
 						subBytes := encodeMessage(table, fileID, f, scope, grp.info.TypeName, elemAssignments)
-						msgBuf = appendTag(msgBuf, uint32(tag), 2)
-						msgBuf = appendVarint(msgBuf, uint64(len(subBytes)))
-						msgBuf = append(msgBuf, subBytes...)
+						msgBuf = appendSubMessage(msgBuf, tag, isGroup, false, subBytes)
 					}
 				}
 			} else {
-				// Singular submessage field: merge all sub-assignments and encode ONE message!
+				// Singular submessage or group field: merge all sub-assignments and encode ONE message.
 				var subAssignments []assignment
 				for _, as := range grp.assignments {
 					if len(as.nameParts) > 1 {
@@ -416,9 +478,7 @@ func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, 
 					}
 				}
 				subBytes := encodeMessage(table, fileID, f, scope, grp.info.TypeName, subAssignments)
-				msgBuf = appendTag(msgBuf, uint32(tag), 2)
-				msgBuf = appendVarint(msgBuf, uint64(len(subBytes)))
-				msgBuf = append(msgBuf, subBytes...)
+				msgBuf = appendSubMessage(msgBuf, tag, isGroup, msgSet, subBytes)
 			}
 		} else {
 			msgBuf = encodeScalarField(msgBuf, grp.info, grp.assignments, table, fileID, f, scope)
