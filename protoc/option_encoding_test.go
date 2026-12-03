@@ -79,6 +79,35 @@ enum Feature {
 }`,
 			want: []string{"d2b518020100d8b51800e2b518120a04120200031200120808021a040a001000"},
 		},
+		{
+			name: "proto2 extensions inside an option message pack when packed",
+			source: `syntax = "proto2";
+package n1;
+import "google/protobuf/descriptor.proto";
+message Box { extensions 100 to 199; }
+extend Box { repeated int32 ext_packed = 101 [packed = true]; repeated int32 ext_plain = 102; }
+extend google.protobuf.EnumValueOptions { optional Box box = 50020; }
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  FEATURE_A = 1 [(box) = { [n1.ext_packed]: [1, 2, 0], [n1.ext_plain]: [1, 0] }];
+  FEATURE_B = 2 [(box).(n1.ext_packed) = 1, (box).(n1.ext_packed) = 0];
+}`,
+			want: []string{"a2b6180caa0603010200b00601b00600", "a2b61805aa06020100"},
+		},
+		{
+			name: "editions extensions inside an option message follow repeated_field_encoding",
+			source: `edition = "2023";
+package n2;
+import "google/protobuf/descriptor.proto";
+message Box { extensions 100 to 199; }
+extend Box { repeated int32 ext_packed = 101; repeated int32 ext_expanded = 102 [features.repeated_field_encoding = EXPANDED]; }
+extend google.protobuf.EnumValueOptions { Box box = 50021; }
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  FEATURE_A = 1 [(box) = { [n2.ext_packed]: [1, 2, 0], [n2.ext_expanded]: [1, 0] }];
+}`,
+			want: []string{"aab6180caa0603010200b00601b00600"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -341,6 +341,7 @@ func encodeMessage(table *linker.SymbolTable, fileID uint32, f *parser.ASTFile, 
 					TypeKind:  extSym.TypeKind,
 					TypeName:  extSym.TypeName,
 					Label:     extSym.Label,
+					IsPacked:  extSym.IsPacked,
 				}
 				found = true
 			} else if msgTypeName == featureSetTypeName {
