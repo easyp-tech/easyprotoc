@@ -1144,7 +1144,7 @@ func (p *Parser) parseMessageBody(msgIdx uint32, startPos uint32, openBraceSpan 
 
 func (p *Parser) parseFieldOrGroup(msgName string) (fldIdx uint32, groupMsgIdx uint32, isGroup bool, ok bool) {
 	startTok := p.peek()
-	label := LabelUnspecified
+	var label FieldLabel
 	var labelSpan TextSpan
 	isProto3Opt := false
 

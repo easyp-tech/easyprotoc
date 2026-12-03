@@ -155,7 +155,7 @@ type FieldNode struct {
 	DefaultOpt     TextSpan      // "default = ..." item span as written, or empty
 	DefaultValKind OptionValKind // Literal kind of explicit default value
 	Extendee       TextSpan      // Target message if this is an extension
-	ExtendeeSpan   TextSpan // Original source extendee span
+	ExtendeeSpan   TextSpan      // Original source extendee span
 
 	LabelSpan         TextSpan // "optional", "required", "repeated" token span
 	TypeSpan          TextSpan // source type span (e.g. "map<string, int32>" for map fields)
