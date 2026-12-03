@@ -161,7 +161,15 @@ func (t *SymbolTable) resolveExtension(fileID uint32, f *parser.ASTFile, ext *pa
 	}
 
 	// Extension type resolution
-	if ext.TypeKind == parser.TypeUnresolved || ext.TypeKind == parser.TypeMessage || ext.TypeKind == parser.TypeEnum {
+	if ext.TypeKind == parser.TypeGroup {
+		typeStr := ext.TypeName.String(f.Src)
+		if sym, ok := t.resolveMessageRef(fileID, f, scope, typeStr, sourceSpan(ext.TypeSpan, ext.TypeName)); ok {
+			canonical := "." + sym.FullName
+			ext.TypeName = f.InternString(canonical)
+			t.Symbols[extSymID].TypeKind = parser.TypeGroup
+			t.Symbols[extSymID].TypeName = canonical
+		}
+	} else if ext.TypeKind == parser.TypeUnresolved || ext.TypeKind == parser.TypeMessage || ext.TypeKind == parser.TypeEnum {
 		typeStr := ext.TypeName.String(f.Src)
 		if sym, ok := t.resolveTypeRef(fileID, f, scope, typeStr, sourceSpan(ext.TypeSpan, ext.TypeName)); ok {
 			if sym.Kind == SymEnum {
@@ -190,7 +198,13 @@ func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx ui
 		fldIdx := f.ChildIndices[fi]
 		fld := &f.Fields[fldIdx]
 
-		if fld.TypeKind == parser.TypeUnresolved || fld.TypeKind == parser.TypeMessage || fld.TypeKind == parser.TypeEnum {
+		if fld.TypeKind == parser.TypeGroup {
+			typeStr := fld.TypeName.String(f.Src)
+			if sym, ok := t.resolveMessageRef(fileID, f, mFullName, typeStr, sourceSpan(fld.TypeSpan, fld.TypeName)); ok {
+				canonical := "." + sym.FullName
+				fld.TypeName = f.InternString(canonical)
+			}
+		} else if fld.TypeKind == parser.TypeUnresolved || fld.TypeKind == parser.TypeMessage || fld.TypeKind == parser.TypeEnum {
 			typeStr := fld.TypeName.String(f.Src)
 			if sym, ok := t.resolveTypeRef(fileID, f, mFullName, typeStr, sourceSpan(fld.TypeSpan, fld.TypeName)); ok {
 				if sym.Kind == SymEnum {
@@ -214,6 +228,13 @@ func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx ui
 			info.Implicit = implicit
 			info.IsPacked = packed
 			t.MessageFields[canonicalMsg][fldName] = info
+			if fld.TypeKind == parser.TypeGroup {
+				if groupName := fld.TypeSpan.String(f.Src); groupName != "" && groupName != fldName {
+					if alias, exists := t.MessageFields[canonicalMsg][groupName]; exists && alias.TagNumber == fld.Number {
+						t.MessageFields[canonicalMsg][groupName] = info
+					}
+				}
+			}
 		}
 		if symID, ok := t.ByName[joinScope(mFullName, fldName)]; ok {
 			t.Symbols[symID].TypeKind = fld.TypeKind

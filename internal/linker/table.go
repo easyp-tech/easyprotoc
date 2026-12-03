@@ -2,6 +2,7 @@ package linker
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/easyp-tech/easyprotoc/parser"
@@ -302,8 +303,28 @@ func (t *SymbolTable) indexEnum(fileID uint32, f *parser.ASTFile, enumIdx uint32
 	}
 }
 
+func isMessageSetOption(f *parser.ASTFile, m *parser.MessageNode) bool {
+	for _, oi := range children(f, m.Options) {
+		opt := &f.Options[oi]
+		parts := f.OptionNameParts[opt.NameParts.Start:opt.NameParts.End()]
+		if len(parts) == 1 && !parts[0].IsExtension && parts[0].Name.String(f.Src) == "message_set_wire_format" {
+			return opt.ValSpan.String(f.Src) == "true"
+		}
+	}
+	return false
+}
+
 func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint32, parentScope string, parentSymID uint32) {
 	m := &f.Messages[msgIdx]
+	m.IsMessageSet = isMessageSetOption(f, m)
+	if m.IsMessageSet {
+		for _, ri := range children(f, m.ExtensionRanges) {
+			er := &f.ExtensionRanges[ri]
+			if er.EndSpan.String(f.Src) == "max" {
+				er.End = math.MaxInt32
+			}
+		}
+	}
 	mName := m.Name.String(f.Src)
 	mFullName := joinScope(parentScope, mName)
 	canonicalMsg := "." + mFullName
@@ -325,12 +346,20 @@ func (t *SymbolTable) indexMessage(fileID uint32, f *parser.ASTFile, msgIdx uint
 		t.Symbols[fldSymID].TypeName = fld.TypeName.String(f.Src)
 		t.Symbols[fldSymID].Label = fld.Label
 
-		t.MessageFields[canonicalMsg][fldName] = FieldInfo{
+		info := FieldInfo{
 			Name:      fldName,
 			TagNumber: fld.Number,
 			TypeKind:  fld.TypeKind,
 			TypeName:  fld.TypeName.String(f.Src),
 			Label:     fld.Label,
+		}
+		t.MessageFields[canonicalMsg][fldName] = info
+		if fld.TypeKind == parser.TypeGroup {
+			if groupName := fld.TypeSpan.String(f.Src); groupName != "" && groupName != fldName {
+				if _, exists := t.MessageFields[canonicalMsg][groupName]; !exists {
+					t.MessageFields[canonicalMsg][groupName] = info
+				}
+			}
 		}
 	}
 
