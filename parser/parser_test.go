@@ -124,8 +124,8 @@ extend Outer {
 		t.Fatalf("expected 1 extension field, got %d", len(ast.Extensions))
 	}
 	ext := &ast.Extensions[0]
-	if ext.Extendee.String(ast.Src) != ".test.proto2.Outer" {
-		t.Errorf("expected extendee .test.proto2.Outer, got %q", ext.Extendee.String(ast.Src))
+	if ext.Extendee.String(ast.Src) != "Outer" {
+		t.Errorf("expected extendee Outer, got %q", ext.Extendee.String(ast.Src))
 	}
 }
 
@@ -367,20 +367,20 @@ service TestService {
 		t.Fatalf("expected 1 method, got %d", len(ast.Methods))
 	}
 	m := &ast.Methods[0]
-	if m.InputType.String(ast.Src) != ".test.pkg.Ping" {
-		t.Errorf("expected input type .test.pkg.Ping, got %q", m.InputType.String(ast.Src))
+	if m.InputType.String(ast.Src) != "Ping" {
+		t.Errorf("expected input type Ping, got %q", m.InputType.String(ast.Src))
 	}
-	if m.OutputType.String(ast.Src) != ".test.pkg.Pong" {
-		t.Errorf("expected output type .test.pkg.Pong, got %q", m.OutputType.String(ast.Src))
+	if m.OutputType.String(ast.Src) != "Pong" {
+		t.Errorf("expected output type Pong, got %q", m.OutputType.String(ast.Src))
 	}
 
-	// Check map field synthetic type name qualification
+	// Check map field synthetic type name
 	foundMapField := false
 	for _, fld := range ast.Fields {
 		if fld.Name.String(ast.Src) == "dict" {
 			foundMapField = true
-			if fld.TypeName.String(ast.Src) != ".test.pkg.Container.DictEntry" {
-				t.Errorf("expected map entry type .test.pkg.Container.DictEntry, got %q", fld.TypeName.String(ast.Src))
+			if fld.TypeName.String(ast.Src) != "DictEntry" {
+				t.Errorf("expected map entry type DictEntry, got %q", fld.TypeName.String(ast.Src))
 			}
 		}
 	}

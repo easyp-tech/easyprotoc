@@ -16,6 +16,7 @@
 # Env:
 #   RUNS, WARMUP      measured and warmup runs per command (default 10, 2)
 #   CORPORA           default "wkt compute api-common googleapis"
+#                     (parity also includes "proto2")
 #   IMPLS             default "protoc protocompile easyprotoc [$CANDIDATE_NAME]"
 #                     for full and nosrc
 #   CANDIDATE         any other protoc-compatible binary to add to the table,
@@ -23,6 +24,7 @@
 #   PROTOC            use this protoc instead of downloading the pinned release;
 #                     its include/ is taken from PROTOC_INCLUDE or ../include
 #   GOOGLEAPIS        use this googleapis checkout instead of the pinned one
+#   PROTOBUF          use this protobuf checkout instead of the pinned one (proto2 corpus)
 #   OUT               results prefix (default bench/results/<date>-<os>-<arch>):
 #                     <prefix>-<mode>.jsonl per mode and <prefix>.md with all tables
 # Kept bash-3.2 compatible (macOS /bin/bash).
@@ -36,6 +38,8 @@ BIN="$CACHE/bin"
 PROTOC_VERSION=36.2
 GOOGLEAPIS_REPO=https://github.com/googleapis/googleapis.git
 GOOGLEAPIS_COMMIT=8f11fef85d174acbf58caac5afd6456e982c3595
+PROTOBUF_REPO=https://github.com/protocolbuffers/protobuf.git
+PROTOBUF_COMMIT=2c74169b34066ceb8ddb6b882fcb3fb32d737a55
 
 command="${1:-bench}"
 case "$command" in
@@ -49,7 +53,8 @@ esac
 mkdir -p "$BIN"
 echo "build easyprotoc and bench tools" >&2
 (cd "$ROOT" && go build -o "$BIN/easyprotoc" ./cmd/easyprotoc)
-(cd "$BENCH" && go build -o "$BIN/" ./cmd/benchrun ./cmd/fdsdiff ./cmd/fetch-protoc ./cmd/parsebench ./cmd/protocompile-cli)
+(cd "$BENCH" && go build -o "$BIN/" ./cmd/benchrun ./cmd/fetch-protoc ./cmd/parsebench ./cmd/protocompile-cli)
+(cd "$BENCH" && go build -tags protolegacy -o "$BIN/fdsdiff" ./cmd/fdsdiff)
 
 if [ -z "${PROTOC:-}" ]; then
   PROTOC="$CACHE/protoc-$PROTOC_VERSION/bin/protoc"
@@ -71,8 +76,35 @@ if [ -z "${GOOGLEAPIS:-}" ]; then
   fi
 fi
 
-# Corpus lists, one proto path per line relative to googleapis:
+if [ "$command" = parity ]; then
+  corpora="${CORPORA:-wkt proto2 compute api-common googleapis}"
+else
+  corpora="${CORPORA:-wkt compute api-common googleapis}"
+fi
+
+need_protobuf=0
+for c in $corpora; do
+  if [ "$c" = proto2 ]; then
+    need_protobuf=1
+  fi
+done
+if [ "$need_protobuf" -eq 1 ]; then
+  if [ -z "${PROTOBUF:-}" ]; then
+    PROTOBUF="$CACHE/protobuf"
+    if [ "$(git -C "$PROTOBUF" rev-parse HEAD 2>/dev/null || true)" != "$PROTOBUF_COMMIT" ]; then
+      echo "fetch protobuf $PROTOBUF_COMMIT" >&2
+      rm -rf "$PROTOBUF"
+      git init -q "$PROTOBUF"
+      git -C "$PROTOBUF" sparse-checkout set --no-cone '/src/google/protobuf'
+      git -C "$PROTOBUF" fetch -q --depth 1 --filter=blob:none "$PROTOBUF_REPO" "$PROTOBUF_COMMIT"
+      git -C "$PROTOBUF" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    fi
+  fi
+fi
+
+# Corpus lists, one proto path per line relative to googleapis (or protobuf/src for proto2):
 #   wkt         google/protobuf/descriptor.proto: process startup
+#   proto2      upstream protobuf proto2 test suite (groups, MessageSet, custom options, defaults)
 #   compute     google/cloud/compute/v1/compute.proto: one 4 MB file
 #   api-common  google/{api,rpc,type,longrunning}: a small real project
 #   googleapis  google/** and grafeas/**, about 7.4k files
@@ -84,6 +116,22 @@ echo "google/protobuf/descriptor.proto" >"$CORPUS_DIR/wkt.args"
 echo "google/cloud/compute/v1/compute.proto" >"$CORPUS_DIR/compute.args"
 list google/api google/rpc google/type google/longrunning >"$CORPUS_DIR/api-common.args"
 list google grafeas >"$CORPUS_DIR/googleapis.args"
+cat >"$CORPUS_DIR/proto2.args" <<'EOF'
+google/protobuf/map_proto2_unittest.proto
+google/protobuf/test_messages_proto2.proto
+google/protobuf/unittest.proto
+google/protobuf/unittest_custom_options.proto
+google/protobuf/unittest_embed_optimize_for.proto
+google/protobuf/unittest_empty.proto
+google/protobuf/unittest_enormous_descriptor.proto
+google/protobuf/unittest_extension_set.proto
+google/protobuf/unittest_lite_imports_nonlite.proto
+google/protobuf/unittest_mset.proto
+google/protobuf/unittest_mset_wire_format.proto
+google/protobuf/unittest_no_generic_services.proto
+google/protobuf/unittest_optimize_for.proto
+google/protobuf/unittest_retention.proto
+EOF
 
 CANDIDATE_NAME="${CANDIDATE_NAME:-candidate}"
 impl_cmd() {
@@ -106,10 +154,13 @@ compile_args() {
   if [ "${3:-full}" = nosrc ]; then
     source_info=""
   fi
-  echo "-I$GOOGLEAPIS -I$PROTOC_INCLUDE --include_imports $source_info --descriptor_set_out=$2 @$CORPUS_DIR/$1.args"
+  if [ "$1" = proto2 ]; then
+    echo "-I$PROTOBUF/src -I$PROTOC_INCLUDE --include_imports $source_info --descriptor_set_out=$2 @$CORPUS_DIR/$1.args"
+  else
+    echo "-I$GOOGLEAPIS -I$PROTOC_INCLUDE --include_imports $source_info --descriptor_set_out=$2 @$CORPUS_DIR/$1.args"
+  fi
 }
 
-corpora="${CORPORA:-wkt compute api-common googleapis}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -154,10 +205,14 @@ for mode in $modes; do
   rm -f "$out"
   for corpus in $corpora; do
     if [ "$mode" = parse ]; then
+      parse_inc="$GOOGLEAPIS"
+      if [ "$corpus" = proto2 ]; then
+        parse_inc="$PROTOBUF/src"
+      fi
       for impl in protocompile easyprotoc; do
         "$BIN/benchrun" run -name "$impl" -corpus "$corpus/$mode" \
           -n "${RUNS:-10}" -warmup "${WARMUP:-2}" -out "$out" -- \
-          "$BIN/parsebench" -impl "$impl" -I "$GOOGLEAPIS" -I "$PROTOC_INCLUDE" "@$CORPUS_DIR/$corpus.args"
+          "$BIN/parsebench" -impl "$impl" -I "$parse_inc" -I "$PROTOC_INCLUDE" "@$CORPUS_DIR/$corpus.args"
       done
       continue
     fi

@@ -174,12 +174,15 @@ message Box {
   repeated other.Item items = 2;
   other.Kind kind = 3;
   repeated other.Kind kinds = 4;
+  .other.Kind fqn_kind = 5;
+  repeated .other.Kind fqn_kinds = 6;
   extensions 100 to 199;
 }
 
 extend Box {
   repeated other.Item ext_items = 100;
   repeated other.Kind ext_kinds = 101;
+  repeated .other.Kind ext_fqn_kinds = 102;
 }
 `)
 	files := []*parser.ASTFile{fOther, fMain}
@@ -195,6 +198,8 @@ extend Box {
 		{"items", false, false},
 		{"kind", true, false},
 		{"kinds", false, true},
+		{"fqn_kind", true, false},
+		{"fqn_kinds", false, true},
 	}
 	for _, tc := range cases {
 		info := fields[tc.name]
@@ -206,9 +211,89 @@ extend Box {
 			t.Errorf("field symbol %s: packed=%v kind=%v, want packed=%v kind=%v", tc.name, sym.IsPacked, sym.TypeKind, tc.packed, info.TypeKind)
 		}
 	}
-	for name, packed := range map[string]bool{"main.ext_items": false, "main.ext_kinds": true} {
+	for name, packed := range map[string]bool{"main.ext_items": false, "main.ext_kinds": true, "main.ext_fqn_kinds": true} {
 		if sym := table.Symbols[table.ByName[name]]; sym.IsPacked != packed {
 			t.Errorf("extension %s: packed=%v, want %v", name, sym.IsPacked, packed)
+		}
+	}
+}
+
+func TestResolveGroupsMapsServicesAndNestedExtend(t *testing.T) {
+	t.Parallel()
+	f := parseTestFile(t, "test.proto", `
+syntax = "proto2";
+package test.pkg;
+
+message Ping {}
+message Pong {}
+message Foo { extensions 100 to 200; }
+message T {}
+
+message Outer {
+  message Foo { extensions 100 to 200; }
+  message T {}
+  extend Foo {
+    optional T t = 101;
+    optional group ExtGroup = 102 {
+      optional int32 x = 1;
+    }
+  }
+  optional group MyGroup = 1 {
+    optional int32 a = 1;
+  }
+  map<string, int32> dict = 2;
+}
+
+service TestService {
+  rpc Exchange(Ping) returns (Pong);
+}
+`)
+	table := linker.NewSymbolTable([]*parser.ASTFile{f}, map[string]*parser.ASTFile{"test.proto": f})
+	table.ResolveTypes()
+	table.Validate()
+
+	if len(f.Errors) > 0 {
+		t.Fatalf("unexpected linker errors: %v", f.Errors)
+	}
+	if got := f.Methods[0].InputType.String(f.Src); got != ".test.pkg.Ping" {
+		t.Errorf("method input = %q, want .test.pkg.Ping", got)
+	}
+	if got := f.Methods[0].OutputType.String(f.Src); got != ".test.pkg.Pong" {
+		t.Errorf("method output = %q, want .test.pkg.Pong", got)
+	}
+	for i := range f.Fields {
+		fld := &f.Fields[i]
+		switch fld.Name.String(f.Src) {
+		case "dict":
+			if got := fld.TypeName.String(f.Src); got != ".test.pkg.Outer.DictEntry" {
+				t.Errorf("dict type = %q, want .test.pkg.Outer.DictEntry", got)
+			}
+		case "mygroup":
+			if fld.TypeKind != parser.TypeGroup {
+				t.Errorf("mygroup kind = %v, want TypeGroup", fld.TypeKind)
+			}
+			if got := fld.TypeName.String(f.Src); got != ".test.pkg.Outer.MyGroup" {
+				t.Errorf("mygroup type = %q, want .test.pkg.Outer.MyGroup", got)
+			}
+		}
+	}
+	for i := range f.Extensions {
+		ext := &f.Extensions[i]
+		if got := ext.Extendee.String(f.Src); got != ".test.pkg.Outer.Foo" {
+			t.Errorf("ext %s extendee = %q, want .test.pkg.Outer.Foo", ext.Name.String(f.Src), got)
+		}
+		switch ext.Name.String(f.Src) {
+		case "t":
+			if got := ext.TypeName.String(f.Src); got != ".test.pkg.Outer.T" {
+				t.Errorf("ext t type = %q, want .test.pkg.Outer.T", got)
+			}
+		case "extgroup":
+			if ext.TypeKind != parser.TypeGroup {
+				t.Errorf("extgroup kind = %v, want TypeGroup", ext.TypeKind)
+			}
+			if got := ext.TypeName.String(f.Src); got != ".test.pkg.Outer.ExtGroup" {
+				t.Errorf("extgroup type = %q, want .test.pkg.Outer.ExtGroup", got)
+			}
 		}
 	}
 }

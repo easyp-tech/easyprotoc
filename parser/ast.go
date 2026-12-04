@@ -150,11 +150,12 @@ type FieldNode struct {
 	Span           TextSpan
 	Options        Span32 // Index range in ASTFile.Options
 
-	CustomJSONName TextSpan // Explicit [json_name = "..."], or empty
-	DefaultVal     TextSpan // Explicit [default = "..."], or empty
-	DefaultOpt     TextSpan // "default = ..." item span as written, or empty
-	Extendee       TextSpan // Target message if this is an extension
-	ExtendeeSpan   TextSpan // Original source extendee span
+	CustomJSONName TextSpan      // Explicit [json_name = "..."], or empty
+	DefaultVal     TextSpan      // Explicit [default = "..."], or empty
+	DefaultOpt     TextSpan      // "default = ..." item span as written, or empty
+	DefaultValKind OptionValKind // Literal kind of explicit default value
+	Extendee       TextSpan      // Target message if this is an extension
+	ExtendeeSpan   TextSpan      // Original source extendee span
 
 	LabelSpan         TextSpan // "optional", "required", "repeated" token span
 	TypeSpan          TextSpan // source type span (e.g. "map<string, int32>" for map fields)
@@ -193,8 +194,9 @@ type MessageNode struct {
 	Options         Span32 // Index range in ASTFile.Options
 	Decls           []DeclRef
 
-	IsMapEntry bool // Synthetic map entry
-	IsGroup    bool // Synthetic group message
+	IsMapEntry   bool // Synthetic map entry
+	IsGroup      bool // Synthetic group message
+	IsMessageSet bool // option message_set_wire_format = true
 
 	CustomOptionsWire []byte
 }

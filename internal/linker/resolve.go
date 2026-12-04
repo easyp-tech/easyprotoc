@@ -104,20 +104,21 @@ func (t *SymbolTable) ResolveTypes() {
 // ResolveFile resolves field types, service method input/output types, and extension extendees for a single file.
 func (t *SymbolTable) ResolveFile(fileID uint32, f *parser.ASTFile) {
 	pkg := f.Package.String(f.Src)
+	features := fileFeatures(f)
 
 	// 1. Resolve top-level extensions
 	for _, ei := range children(f, f.TopLevelExtensions) {
 		ext := &f.Extensions[ei]
 		extFullName := joinScope(pkg, ext.Name.String(f.Src))
 		if extSymID, ok := t.ByName[extFullName]; ok {
-			t.resolveExtension(fileID, f, ext, extSymID, pkg)
+			t.resolveExtension(fileID, f, ext, extSymID, pkg, features)
 		}
 	}
 
 	// 2. Resolve messages (fields, nested extensions, nested messages)
 	for mi := f.TopLevelMessages.Start; mi < f.TopLevelMessages.End(); mi++ {
 		msgIdx := f.ChildIndices[mi]
-		t.resolveMessage(fileID, f, msgIdx, pkg)
+		t.resolveMessage(fileID, f, msgIdx, pkg, features)
 	}
 
 	// 3. Resolve service methods
@@ -141,7 +142,7 @@ func (t *SymbolTable) ResolveFile(fileID uint32, f *parser.ASTFile) {
 	}
 }
 
-func (t *SymbolTable) resolveExtension(fileID uint32, f *parser.ASTFile, ext *parser.FieldNode, extSymID uint32, scope string) {
+func (t *SymbolTable) resolveExtension(fileID uint32, f *parser.ASTFile, ext *parser.FieldNode, extSymID uint32, scope string, inherited fieldFeatures) {
 	// Extendee resolution
 	extendeeStr := ext.Extendee.String(f.Src)
 	if sym, ok := t.resolveMessageRef(fileID, f, scope, extendeeStr, sourceSpan(ext.ExtendeeSpan, ext.Extendee)); ok {
@@ -160,7 +161,15 @@ func (t *SymbolTable) resolveExtension(fileID uint32, f *parser.ASTFile, ext *pa
 	}
 
 	// Extension type resolution
-	if ext.TypeKind == parser.TypeUnresolved || ext.TypeKind == parser.TypeMessage || ext.TypeKind == parser.TypeEnum {
+	if ext.TypeKind == parser.TypeGroup {
+		typeStr := ext.TypeName.String(f.Src)
+		if sym, ok := t.resolveMessageRef(fileID, f, scope, typeStr, sourceSpan(ext.TypeSpan, ext.TypeName)); ok {
+			canonical := "." + sym.FullName
+			ext.TypeName = f.InternString(canonical)
+			t.Symbols[extSymID].TypeKind = parser.TypeGroup
+			t.Symbols[extSymID].TypeName = canonical
+		}
+	} else if ext.TypeKind == parser.TypeUnresolved || ext.TypeKind == parser.TypeMessage || ext.TypeKind == parser.TypeEnum {
 		typeStr := ext.TypeName.String(f.Src)
 		if sym, ok := t.resolveTypeRef(fileID, f, scope, typeStr, sourceSpan(ext.TypeSpan, ext.TypeName)); ok {
 			if sym.Kind == SymEnum {
@@ -172,15 +181,15 @@ func (t *SymbolTable) resolveExtension(fileID uint32, f *parser.ASTFile, ext *pa
 			ext.TypeName = f.InternString(canonical)
 			t.Symbols[extSymID].TypeKind = ext.TypeKind
 			t.Symbols[extSymID].TypeName = canonical
-			if ext.TypeKind == parser.TypeMessage {
-				t.Symbols[extSymID].IsPacked = false
-			}
 		}
 	}
+
+	_, t.Symbols[extSymID].IsPacked = fieldEncoding(f, ext, inherited, false)
 }
 
-func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx uint32, parentScope string) {
+func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx uint32, parentScope string, inherited fieldFeatures) {
 	m := &f.Messages[msgIdx]
+	features := applyFeatures(f, children(f, m.Options), inherited)
 	mFullName := joinScope(parentScope, m.Name.String(f.Src))
 	canonicalMsg := "." + mFullName
 
@@ -189,7 +198,13 @@ func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx ui
 		fldIdx := f.ChildIndices[fi]
 		fld := &f.Fields[fldIdx]
 
-		if fld.TypeKind == parser.TypeUnresolved || fld.TypeKind == parser.TypeMessage || fld.TypeKind == parser.TypeEnum {
+		if fld.TypeKind == parser.TypeGroup {
+			typeStr := fld.TypeName.String(f.Src)
+			if sym, ok := t.resolveMessageRef(fileID, f, mFullName, typeStr, sourceSpan(fld.TypeSpan, fld.TypeName)); ok {
+				canonical := "." + sym.FullName
+				fld.TypeName = f.InternString(canonical)
+			}
+		} else if fld.TypeKind == parser.TypeUnresolved || fld.TypeKind == parser.TypeMessage || fld.TypeKind == parser.TypeEnum {
 			typeStr := fld.TypeName.String(f.Src)
 			if sym, ok := t.resolveTypeRef(fileID, f, mFullName, typeStr, sourceSpan(fld.TypeSpan, fld.TypeName)); ok {
 				if sym.Kind == SymEnum {
@@ -200,34 +215,38 @@ func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx ui
 				canonical := "." + sym.FullName
 				fld.TypeName = f.InternString(canonical)
 			}
+		}
 
-			// Update FieldInfo and the field symbol: the encoding was indexed
-			// before the type resolved, and a message field has neither
-			// implicit presence nor packing.
-			fldName := fld.Name.String(f.Src)
-			message := fld.TypeKind == parser.TypeMessage
-			if info, ok := t.MessageFields[canonicalMsg][fldName]; ok {
-				info.TypeKind = fld.TypeKind
-				info.TypeName = fld.TypeName.String(f.Src)
-				if message {
-					info.Implicit, info.IsPacked = false, false
-				}
-				t.MessageFields[canonicalMsg][fldName] = info
-			}
-			if symID, ok := t.ByName[joinScope(mFullName, fldName)]; ok {
-				t.Symbols[symID].TypeKind = fld.TypeKind
-				t.Symbols[symID].TypeName = fld.TypeName.String(f.Src)
-				if message {
-					t.Symbols[symID].IsPacked = false
+		// Compute field encoding after TypeKind is resolved so leading-dot
+		// imported enums and relative imported messages both get final rules.
+		implicit, packed := fieldEncoding(f, fld, features, m.IsMapEntry)
+		fldName := fld.Name.String(f.Src)
+		typeName := fld.TypeName.String(f.Src)
+		if info, ok := t.MessageFields[canonicalMsg][fldName]; ok {
+			info.TypeKind = fld.TypeKind
+			info.TypeName = typeName
+			info.Implicit = implicit
+			info.IsPacked = packed
+			t.MessageFields[canonicalMsg][fldName] = info
+			if fld.TypeKind == parser.TypeGroup {
+				if groupName := fld.TypeSpan.String(f.Src); groupName != "" && groupName != fldName {
+					if alias, exists := t.MessageFields[canonicalMsg][groupName]; exists && alias.TagNumber == fld.Number {
+						t.MessageFields[canonicalMsg][groupName] = info
+					}
 				}
 			}
+		}
+		if symID, ok := t.ByName[joinScope(mFullName, fldName)]; ok {
+			t.Symbols[symID].TypeKind = fld.TypeKind
+			t.Symbols[symID].TypeName = typeName
+			t.Symbols[symID].IsPacked = packed
 		}
 	}
 
 	// Nested messages
 	for nmi := m.NestedMessages.Start; nmi < m.NestedMessages.End(); nmi++ {
 		subIdx := f.ChildIndices[nmi]
-		t.resolveMessage(fileID, f, subIdx, mFullName)
+		t.resolveMessage(fileID, f, subIdx, mFullName, features)
 	}
 
 	// Nested extensions
@@ -236,7 +255,7 @@ func (t *SymbolTable) resolveMessage(fileID uint32, f *parser.ASTFile, msgIdx ui
 		ext := &f.Extensions[extIdx]
 		extFullName := joinScope(mFullName, ext.Name.String(f.Src))
 		if extSymID, ok := t.ByName[extFullName]; ok {
-			t.resolveExtension(fileID, f, ext, extSymID, mFullName)
+			t.resolveExtension(fileID, f, ext, extSymID, mFullName, features)
 		}
 	}
 }

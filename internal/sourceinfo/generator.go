@@ -2,6 +2,7 @@ package sourceinfo
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/easyp-tech/easyprotoc/internal/linker"
@@ -15,6 +16,28 @@ type generator struct {
 	symTable  *linker.SymbolTable
 	comments  *CommentTable
 	locations []Location
+	curScope  string
+}
+
+func joinScope(parent, name string) string {
+	if parent == "" {
+		return name
+	}
+	if name == "" {
+		return parent
+	}
+	return parent + "." + name
+}
+
+func formatPathKey(path []int32) string {
+	var sb strings.Builder
+	for i, v := range path {
+		if i > 0 {
+			sb.WriteByte('.')
+		}
+		sb.WriteString(strconv.FormatInt(int64(v), 10))
+	}
+	return sb.String()
 }
 
 func slicesClone(p []int32) []int32 {
@@ -62,6 +85,7 @@ func Generate(f *parser.ASTFile, fileID uint32, symTable *linker.SymbolTable) *F
 		symTable:  symTable,
 		comments:  comments,
 		locations: make([]Location, 0, 128),
+		curScope:  f.Package.String(f.Src),
 	}
 
 	// 1. Root location path: []
@@ -100,8 +124,8 @@ func Generate(f *parser.ASTFile, fileID uint32, symTable *linker.SymbolTable) *F
 
 	// 3. Top-level declarations in original source order
 	var depIdx, pubDepIdx, weakDepIdx int32
-	var msgIdx, enumIdx, svcIdx, extIdx int32
-	fileOptCounts := make(map[int32]int32)
+	var enumIdx, svcIdx, extIdx int32
+	fileOptCounts := make(map[string]int32)
 	var fileUninterpIdx int32
 
 	for _, decl := range f.Decls {
@@ -129,8 +153,17 @@ func Generate(f *parser.ASTFile, fileID uint32, symTable *linker.SymbolTable) *F
 			if m.IsMapEntry || m.IsGroup {
 				continue
 			}
-			g.generateMessage(m, nil, []int32{4, msgIdx})
-			msgIdx++
+			var localMsgIdx int32 = -1
+			for mi := f.TopLevelMessages.Start; mi < f.TopLevelMessages.End(); mi++ {
+				if f.ChildIndices[mi] == decl.Index {
+					localMsgIdx = int32(mi - f.TopLevelMessages.Start)
+					break
+				}
+			}
+			if localMsgIdx == -1 {
+				continue
+			}
+			g.generateMessage(m, nil, []int32{4, localMsgIdx})
 		case parser.DeclEnum:
 			en := &f.Enums[decl.Index]
 			g.generateEnum(en, []int32{5, enumIdx})
@@ -141,7 +174,7 @@ func Generate(f *parser.ASTFile, fileID uint32, symTable *linker.SymbolTable) *F
 			svcIdx++
 		case parser.DeclExtend:
 			ext := &f.Extends[decl.Index]
-			g.generateExtend(ext, &extIdx, []int32{7})
+			g.generateExtend(ext, &extIdx, []int32{7}, nil, nil)
 		}
 	}
 
@@ -149,6 +182,10 @@ func Generate(f *parser.ASTFile, fileID uint32, symTable *linker.SymbolTable) *F
 }
 
 func (g *generator) generateMessage(m *parser.MessageNode, groupFieldPath []int32, msgPath []int32) {
+	prevScope := g.curScope
+	g.curScope = joinScope(prevScope, m.Name.String(g.file.Src))
+	defer func() { g.curScope = prevScope }()
+
 	// Whole message block
 	trailingEnd := m.OpenBraceSpan.End
 	if trailingEnd == 0 {
@@ -165,7 +202,7 @@ func (g *generator) generateMessage(m *parser.MessageNode, groupFieldPath []int3
 	// Decls in source order
 	var extRangeIdx, nestedExtIdx int32
 	var resNameIdx, resRangeIdx int32
-	msgOptCounts := make(map[int32]int32)
+	msgOptCounts := make(map[string]int32)
 	var msgUninterpIdx int32
 
 	for _, decl := range m.Decls {
@@ -189,7 +226,7 @@ func (g *generator) generateMessage(m *parser.MessageNode, groupFieldPath []int3
 				var localGroupIdx int32 = -1
 				for nmi := m.NestedMessages.Start; nmi < m.NestedMessages.End(); nmi++ {
 					candidate := &g.file.Messages[g.file.ChildIndices[nmi]]
-					if candidate.IsGroup && candidate.Name == fld.TypeName {
+					if candidate.IsGroup && candidate.Span == fld.Span {
 						groupMsg = candidate
 						localGroupIdx = int32(nmi - m.NestedMessages.Start)
 						break
@@ -239,7 +276,7 @@ func (g *generator) generateMessage(m *parser.MessageNode, groupFieldPath []int3
 			g.generateExtensionRangeDecl(erDecl, &extRangeIdx, append(slicesClone(msgPath), 5))
 		case parser.DeclExtend:
 			ext := &g.file.Extends[decl.Index]
-			g.generateExtend(ext, &nestedExtIdx, append(slicesClone(msgPath), 6))
+			g.generateExtend(ext, &nestedExtIdx, append(slicesClone(msgPath), 6), m, msgPath)
 		case parser.DeclOneof:
 			oo := &g.file.Oneofs[decl.Index]
 			if oo.IsSynthetic {
@@ -355,7 +392,7 @@ func (g *generator) generateFieldOptions(fld *parser.FieldNode, fldPath []int32)
 		return items[i].start < items[j].start
 	})
 
-	fldOptCounts := make(map[int32]int32)
+	fldOptCounts := make(map[string]int32)
 	var fldUninterpIdx int32
 
 	for _, item := range items {
@@ -385,8 +422,13 @@ func (g *generator) generateGroupField(fld *parser.FieldNode, fldPath []int32) {
 		g.addLoc(append(slicesClone(fldPath), 4), fld.LabelSpan)
 	}
 	g.addLoc(append(slicesClone(fldPath), 5), fld.GroupKeywordSpan)
-	g.addLoc(append(slicesClone(fldPath), 1), fld.TypeName)
+	nameSpan := fld.TypeSpan
+	if nameSpan.IsEmpty() {
+		nameSpan = fld.TypeName
+	}
+	g.addLoc(append(slicesClone(fldPath), 1), nameSpan)
 	g.addLoc(append(slicesClone(fldPath), 3), fld.NumberSpan)
+	g.generateFieldOptions(fld, fldPath)
 }
 
 func (g *generator) generateOneof(oo *parser.OneofNode, ooPath []int32) {
@@ -397,7 +439,7 @@ func (g *generator) generateOneof(oo *parser.OneofNode, ooPath []int32) {
 	g.addLocWithComments(ooPath, oo.Span, oo.Span.Start, trailingEnd)
 	g.addLoc(append(slicesClone(ooPath), 1), oo.Name)
 
-	ooOptCounts := make(map[int32]int32)
+	ooOptCounts := make(map[string]int32)
 	var ooUninterpIdx int32
 	for oi := oo.Options.Start; oi < oo.Options.End(); oi++ {
 		opt := &g.file.Options[g.file.ChildIndices[oi]]
@@ -406,6 +448,10 @@ func (g *generator) generateOneof(oo *parser.OneofNode, ooPath []int32) {
 }
 
 func (g *generator) generateEnum(en *parser.EnumNode, enumPath []int32) {
+	prevScope := g.curScope
+	g.curScope = joinScope(prevScope, en.Name.String(g.file.Src))
+	defer func() { g.curScope = prevScope }()
+
 	trailingEnd := en.OpenBraceSpan.End
 	if trailingEnd == 0 {
 		trailingEnd = en.Span.End
@@ -414,7 +460,7 @@ func (g *generator) generateEnum(en *parser.EnumNode, enumPath []int32) {
 	g.addLoc(append(slicesClone(enumPath), 1), en.Name)
 
 	var valIdx, resNameIdx, resRangeIdx int32
-	enumOptCounts := make(map[int32]int32)
+	enumOptCounts := make(map[string]int32)
 	var enumUninterpIdx int32
 
 	for _, decl := range en.Decls {
@@ -429,7 +475,7 @@ func (g *generator) generateEnum(en *parser.EnumNode, enumPath []int32) {
 			if !val.OptionsSpan.IsEmpty() {
 				optsPath := append(slicesClone(vPath), 3)
 				g.addLoc(optsPath, val.OptionsSpan)
-				evOptCounts := make(map[int32]int32)
+				evOptCounts := make(map[string]int32)
 				var evUninterpIdx int32
 				for oi := val.Options.Start; oi < val.Options.End(); oi++ {
 					opt := &g.file.Options[g.file.ChildIndices[oi]]
@@ -447,6 +493,10 @@ func (g *generator) generateEnum(en *parser.EnumNode, enumPath []int32) {
 }
 
 func (g *generator) generateService(svc *parser.ServiceNode, svcPath []int32) {
+	prevScope := g.curScope
+	g.curScope = joinScope(prevScope, svc.Name.String(g.file.Src))
+	defer func() { g.curScope = prevScope }()
+
 	trailingEnd := svc.OpenBraceSpan.End
 	if trailingEnd == 0 {
 		trailingEnd = svc.Span.End
@@ -455,7 +505,7 @@ func (g *generator) generateService(svc *parser.ServiceNode, svcPath []int32) {
 	g.addLoc(append(slicesClone(svcPath), 1), svc.Name)
 
 	var rpcIdx int32
-	svcOptCounts := make(map[int32]int32)
+	svcOptCounts := make(map[string]int32)
 	var svcUninterpIdx int32
 
 	for _, decl := range svc.Decls {
@@ -488,7 +538,7 @@ func (g *generator) generateService(svc *parser.ServiceNode, svcPath []int32) {
 			g.addLoc(append(slicesClone(mPath), 3), outSpan)
 			if m.Options.Count > 0 {
 				optsPath := append(slicesClone(mPath), 4)
-				mOptCounts := make(map[int32]int32)
+				mOptCounts := make(map[string]int32)
 				var mUninterpIdx int32
 				for oi := m.Options.Start; oi < m.Options.End(); oi++ {
 					opt := &g.file.Options[g.file.ChildIndices[oi]]
@@ -502,7 +552,7 @@ func (g *generator) generateService(svc *parser.ServiceNode, svcPath []int32) {
 	}
 }
 
-func (g *generator) generateExtend(ext *parser.ExtendNode, extIdx *int32, extendPath []int32) {
+func (g *generator) generateExtend(ext *parser.ExtendNode, extIdx *int32, extendPath []int32, parentMsg *parser.MessageNode, parentMsgPath []int32) {
 	trailingEnd := ext.OpenBraceSpan.End
 	if trailingEnd == 0 {
 		trailingEnd = ext.Span.End
@@ -513,6 +563,34 @@ func (g *generator) generateExtend(ext *parser.ExtendNode, extIdx *int32, extend
 		fld := &g.file.Extensions[g.file.ChildIndices[i]]
 		fldPath := append(slicesClone(extendPath), *extIdx)
 		*extIdx++
+		if fld.TypeKind == parser.TypeGroup {
+			g.generateGroupField(fld, fldPath)
+			var groupMsg *parser.MessageNode
+			var subMsgPath []int32
+			if parentMsg == nil {
+				for mi := g.file.TopLevelMessages.Start; mi < g.file.TopLevelMessages.End(); mi++ {
+					candidate := &g.file.Messages[g.file.ChildIndices[mi]]
+					if candidate.IsGroup && candidate.Span == fld.Span {
+						groupMsg = candidate
+						subMsgPath = []int32{4, int32(mi - g.file.TopLevelMessages.Start)}
+						break
+					}
+				}
+			} else {
+				for nmi := parentMsg.NestedMessages.Start; nmi < parentMsg.NestedMessages.End(); nmi++ {
+					candidate := &g.file.Messages[g.file.ChildIndices[nmi]]
+					if candidate.IsGroup && candidate.Span == fld.Span {
+						groupMsg = candidate
+						subMsgPath = append(slicesClone(parentMsgPath), 3, int32(nmi-parentMsg.NestedMessages.Start))
+						break
+					}
+				}
+			}
+			if groupMsg != nil {
+				g.generateMessage(groupMsg, fldPath, subMsgPath)
+			}
+			continue
+		}
 		g.addLocWithComments(fldPath, fld.Span, fld.Span.Start, fld.Span.End)
 		extSpan := ext.ExtendeeSpan
 		if extSpan.IsEmpty() {
@@ -554,7 +632,7 @@ func (g *generator) generateExtensionRangeDecl(erDecl *parser.ExtensionRangeDecl
 		if !er.OptionsSpan.IsEmpty() {
 			optionsPath := append(slicesClone(rPath), 3)
 			g.addLoc(optionsPath, er.OptionsSpan)
-			optionCounts := make(map[int32]int32)
+			optionCounts := make(map[string]int32)
 			var uninterpretedIndex int32
 			for optionIndex := er.Options.Start; optionIndex < er.Options.End(); optionIndex++ {
 				option := &g.file.Options[g.file.ChildIndices[optionIndex]]
@@ -592,7 +670,7 @@ func (g *generator) generateReserved(resDecl *parser.ReservedDeclNode, resNameId
 	}
 }
 
-func (g *generator) generateOption(opt *parser.OptionNode, compact bool, targetType string, parentPath []int32, optCounts map[int32]int32, uninterpIdx *int32) {
+func (g *generator) generateOption(opt *parser.OptionNode, compact bool, targetType string, parentPath []int32, optCounts map[string]int32, uninterpIdx *int32) {
 	if !compact {
 		g.addLoc(parentPath, opt.Span)
 	}
@@ -604,43 +682,68 @@ func (g *generator) generateOption(opt *parser.OptionNode, compact bool, targetT
 	firstPart := &g.file.OptionNameParts[opt.NameParts.Start]
 	var tag int32
 	var isRep bool
-	var subTags []int32
+	var curType string
 
 	if !firstPart.IsExtension {
 		optName := firstPart.Name.String(g.file.Src)
 		tag = lookupStandardOptionTag(targetType, optName)
 		isRep = (targetType == ".google.protobuf.FieldOptions" && (tag == 19 || tag == 20)) ||
 			(targetType == ".google.protobuf.ExtensionRangeOptions" && optName == "declaration")
+		if optName == "features" {
+			curType = ".google.protobuf.FeatureSet"
+		}
 	} else {
 		extName := firstPart.Name.String(g.file.Src)
-		pkg := g.file.Package.String(g.file.Src)
-		sym, ok := g.symTable.ResolveSymbol(g.fileID, pkg, extName)
+		sym, ok := g.symTable.ResolveSymbol(g.fileID, g.curScope, extName)
 		if ok && sym.Kind == linker.SymExtension {
 			tag = sym.TagNumber
 			isRep = (sym.Label == parser.LabelRepeated)
-			curType := sym.TypeName
-			for i := opt.NameParts.Start + 1; i < opt.NameParts.End(); i++ {
-				subName := g.file.OptionNameParts[i].Name.String(g.file.Src)
-				subTag, nextType := g.lookupFieldTag(curType, subName)
-				if subTag != 0 {
-					subTags = append(subTags, subTag)
-					curType = nextType
-				} else {
-					break
-				}
-			}
+			curType = sym.TypeName
 		}
 	}
 
 	var optPath []int32
 	if tag != 0 {
-		count := optCounts[tag]
-		optCounts[tag]++
 		optPath = append(slicesClone(parentPath), tag)
 		if isRep {
+			key := formatPathKey(optPath)
+			count := optCounts[key]
+			optCounts[key]++
 			optPath = append(optPath, count)
 		}
-		optPath = append(optPath, subTags...)
+		if curType != "" {
+			for i := opt.NameParts.Start + 1; i < opt.NameParts.End(); i++ {
+				part := &g.file.OptionNameParts[i]
+				subName := part.Name.String(g.file.Src)
+				var subTag int32
+				var nextType string
+				var subRep bool
+				if part.IsExtension {
+					extSym, ok := g.symTable.ResolveSymbol(g.fileID, g.curScope, subName)
+					if !ok {
+						extSym, ok = g.symTable.ResolveSymbol(g.fileID, curType, subName)
+					}
+					if ok && extSym.Kind == linker.SymExtension {
+						subTag = extSym.TagNumber
+						nextType = extSym.TypeName
+						subRep = extSym.Label == parser.LabelRepeated
+					}
+				} else {
+					subTag, nextType, subRep = g.lookupFieldTag(curType, subName)
+				}
+				if subTag == 0 {
+					break
+				}
+				optPath = append(optPath, subTag)
+				if subRep {
+					key := formatPathKey(optPath)
+					count := optCounts[key]
+					optCounts[key]++
+					optPath = append(optPath, count)
+				}
+				curType = nextType
+			}
+		}
 	} else {
 		idx := *uninterpIdx
 		*uninterpIdx++
@@ -656,9 +759,9 @@ func (g *generator) generateOption(opt *parser.OptionNode, compact bool, targetT
 	}
 }
 
-func (g *generator) lookupFieldTag(msgTypeName, fieldName string) (int32, string) {
+func (g *generator) lookupFieldTag(msgTypeName, fieldName string) (int32, string, bool) {
 	if g.symTable == nil {
-		return 0, ""
+		return 0, "", false
 	}
 	canonMsg := msgTypeName
 	if !strings.HasPrefix(canonMsg, ".") {
@@ -666,26 +769,56 @@ func (g *generator) lookupFieldTag(msgTypeName, fieldName string) (int32, string
 	}
 	if fields, ok := g.symTable.MessageFields[canonMsg]; ok {
 		if fld, ok := fields[fieldName]; ok {
-			return fld.TagNumber, fld.TypeName
+			return fld.TagNumber, fld.TypeName, fld.Label == parser.LabelRepeated
+		}
+	}
+	if canonMsg == ".google.protobuf.FeatureSet" {
+		if tag := lookupFeatureSetFieldTag(fieldName); tag != 0 {
+			return tag, "", false
 		}
 	}
 	symIdx, ok := g.symTable.ByName[strings.TrimPrefix(canonMsg, ".")]
 	if !ok {
-		return 0, ""
+		return 0, "", false
 	}
 	sym := &g.symTable.Symbols[symIdx]
 	if sym.Kind != linker.SymMessage {
-		return 0, ""
+		return 0, "", false
 	}
 	f := g.symTable.Files[sym.FileID]
 	m := &f.Messages[sym.NodeIndex]
 	for i := m.Fields.Start; i < m.Fields.End(); i++ {
 		fld := &f.Fields[f.ChildIndices[i]]
 		if fld.Name.String(f.Src) == fieldName {
-			return fld.Number, fld.TypeName.String(f.Src)
+			return fld.Number, fld.TypeName.String(f.Src), fld.Label == parser.LabelRepeated
 		}
 	}
-	return 0, ""
+	return 0, "", false
+}
+
+func lookupFeatureSetFieldTag(name string) int32 {
+	switch name {
+	case "field_presence":
+		return 1
+	case "enum_type":
+		return 2
+	case "repeated_field_encoding":
+		return 3
+	case "utf8_validation":
+		return 4
+	case "message_encoding":
+		return 5
+	case "json_format":
+		return 6
+	case "enforce_naming_style":
+		return 7
+	case "default_symbol_visibility":
+		return 8
+	case "enforce_proto_limits":
+		return 9
+	default:
+		return 0
+	}
 }
 
 func lookupStandardOptionTag(targetType, optName string) int32 {

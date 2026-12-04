@@ -59,7 +59,9 @@ func main() {
 	ensureResolver := func() {
 		if !resolverBuilt && !*raw {
 			resolverBuilt = true
-			opts.Resolver = extensionResolverFromRaw(flag.Arg(0), wantRaw)
+			if r := extensionResolverFromRaw(flag.Arg(0), wantRaw); r != nil {
+				opts.Resolver = r
+			}
 			runtime.GC()
 			debug.FreeOSMemory()
 		}
