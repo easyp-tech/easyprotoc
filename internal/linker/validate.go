@@ -21,6 +21,66 @@ func (t *SymbolTable) Validate() {
 	t.validateExtensions()
 }
 
+// ValidateFile runs semantic validation for a single file.
+func (t *SymbolTable) ValidateFile(f *parser.ASTFile) {
+	if f == nil {
+		return
+	}
+	t.validateFile(f)
+	t.validateFileExtensions(f)
+}
+
+func (t *SymbolTable) validateFileExtensions(f *parser.ASTFile) {
+	proto3 := f.Syntax == parser.SyntaxProto3
+	for ei := range f.Extensions {
+		ext := &f.Extensions[ei]
+		if proto3 {
+			if !ext.DefaultOpt.IsEmpty() || !ext.DefaultVal.IsEmpty() {
+				pos := ext.DefaultOpt.Start
+				if ext.DefaultOpt.IsEmpty() {
+					pos = ext.Span.Start
+				}
+				semanticError(f, pos, "Explicit default values are not allowed in proto3.")
+			}
+			if ext.Label == parser.LabelRequired {
+				semanticError(f, ext.LabelSpan.Start, "Required fields are not allowed in proto3.")
+			}
+			if ext.TypeKind == parser.TypeGroup {
+				semanticError(f, ext.GroupKeywordSpan.Start, "Groups are not supported in proto3 syntax.")
+			}
+		} else if !ext.DefaultOpt.IsEmpty() || !ext.DefaultVal.IsEmpty() {
+			t.validateDefault(f, ext)
+		}
+		validatePackedOption(f, ext)
+
+		extendee := ext.Extendee.String(f.Src)
+		symID, ok := t.ByName[strings.TrimPrefix(extendee, ".")]
+		if !ok || t.Symbols[symID].Kind != SymMessage {
+			continue
+		}
+		target := t.Symbols[symID]
+		if int(target.FileID) >= len(t.Files) || t.Files[target.FileID] == nil {
+			continue
+		}
+		tf := t.Files[target.FileID]
+		targetMsg := &tf.Messages[target.NodeIndex]
+		if targetMsg.IsMessageSet && (ext.Label != parser.LabelOptional || ext.TypeKind != parser.TypeMessage) {
+			semanticError(f, ext.Span.Start, "Extensions of MessageSets must be optional messages.")
+		}
+		declared := false
+		for _, ri := range children(tf, targetMsg.ExtensionRanges) {
+			r := tf.ExtensionRanges[ri]
+			if ext.Number >= r.Start && ext.Number < r.End {
+				declared = true
+				break
+			}
+		}
+		if !declared {
+			semanticError(f, ext.NumberSpan.Start, fmt.Sprintf("%q does not declare %d as an extension number.", target.FullName, ext.Number))
+		}
+	}
+}
+
 func (t *SymbolTable) validateFile(f *parser.ASTFile) {
 	proto3 := f.Syntax == parser.SyntaxProto3
 	for mi := range f.Messages {

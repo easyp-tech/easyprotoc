@@ -232,6 +232,22 @@ func (t *CommentTable) TakeTrailing(endPos uint32) string {
 	return t.trailingComments[endPos]
 }
 
+// Leading returns the leading comment associated with startPos without marking it used.
+func (t *CommentTable) Leading(startPos uint32) string {
+	if t == nil {
+		return ""
+	}
+	return t.leadingComments[startPos]
+}
+
+// Trailing returns the trailing comment associated with endPos without marking it used.
+func (t *CommentTable) Trailing(endPos uint32) string {
+	if t == nil {
+		return ""
+	}
+	return t.trailingComments[endPos]
+}
+
 func cleanCommentText(src []byte, start, length uint32, kind lexer.Kind) string {
 	raw := src[start : start+length]
 	if kind == lexer.KindLineComment {
