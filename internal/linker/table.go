@@ -191,6 +191,41 @@ func (t *SymbolTable) AddFile(f *parser.ASTFile) uint32 {
 	return fileID
 }
 
+// AddFiles registers multiple files in the SymbolTable, rebuilds visibility once,
+// and indexes symbols for every newly added or replaced file.
+func (t *SymbolTable) AddFiles(files []*parser.ASTFile) []uint32 {
+	if len(files) == 0 {
+		return nil
+	}
+	ids := make([]uint32, 0, len(files))
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		if existingID, ok := t.FileIDs[f.Path]; ok {
+			t.ClearFileSymbols(existingID)
+			t.Files[existingID] = f
+			ids = append(ids, existingID)
+			continue
+		}
+		fileID := uint32(len(t.Files))
+		t.FileIDs[f.Path] = fileID
+		t.Files = append(t.Files, f)
+		t.FileSymbols = append(t.FileSymbols, nil)
+		if t.uses != nil {
+			t.uses = append(t.uses, make(map[uint32]struct{}))
+		}
+		ids = append(ids, fileID)
+	}
+	t.RebuildVisibility()
+	for _, id := range ids {
+		if int(id) < len(t.Files) && t.Files[id] != nil {
+			t.indexFileSymbols(id, t.Files[id])
+		}
+	}
+	return ids
+}
+
 // DirectImporters returns IDs of files that directly import canonicalPath.
 func (t *SymbolTable) DirectImporters(canonicalPath string) []uint32 {
 	var out []uint32
