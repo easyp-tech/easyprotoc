@@ -34,6 +34,9 @@ type SymbolTable struct {
 	// tracking is on. Tracking is not safe for concurrent resolution.
 	uses     []map[uint32]struct{}
 	tracking bool
+
+	// freeIDs stores reusable indices in Symbols freed by ReindexFile.
+	freeIDs []uint32
 }
 
 // TrackUses starts recording which files each file's resolved names come from.
@@ -85,48 +88,7 @@ func NewSymbolTable(files []*parser.ASTFile, fileMap map[string]*parser.ASTFile)
 	}
 
 	// 2. Build visibility bitset and propagate public imports
-	publicBits := make([][]uint64, numFiles)
-	for i := range publicBits {
-		publicBits[i] = make([]uint64, table.Vis.NumWords())
-	}
-
-	for i, f := range files {
-		callerID := uint32(i)
-		table.Vis.SetVisible(callerID, callerID)
-
-		// Direct imports
-		for _, imp := range f.Imports {
-			impPath := imp.Path.String(f.Src)
-			if targetAST, ok := fileMap[impPath]; ok {
-				if targetID, ok := table.FileIDs[targetAST.Path]; ok {
-					table.Vis.SetVisible(callerID, targetID)
-				}
-			}
-		}
-	}
-
-	// Propagate transitive public imports in topological order
-	for i, f := range files {
-		callerID := uint32(i)
-		for _, imp := range f.Imports {
-			impPath := imp.Path.String(f.Src)
-			if targetAST, ok := fileMap[impPath]; ok {
-				if targetID, ok := table.FileIDs[targetAST.Path]; ok {
-					// Merge target's publicly imported files into caller's visibility
-					table.Vis.MergeBits(callerID, publicBits[targetID])
-
-					// If this import is public, re-export target and target's public imports
-					if imp.Kind == parser.ImportPublic {
-						wordIdx := int(targetID) / 64
-						publicBits[callerID][wordIdx] |= uint64(1) << (targetID % 64)
-						for w := 0; w < table.Vis.NumWords(); w++ {
-							publicBits[callerID][w] |= publicBits[targetID][w]
-						}
-					}
-				}
-			}
-		}
-	}
+	table.RebuildVisibility()
 
 	// 3. Index symbols across all files
 	for i, f := range files {
@@ -137,34 +99,184 @@ func NewSymbolTable(files []*parser.ASTFile, fileMap map[string]*parser.ASTFile)
 	return table
 }
 
-// ReindexFile replaces a single file's AST in the SymbolTable and re-indexes its symbols in O(file_symbols).
-func (t *SymbolTable) ReindexFile(fileID uint32, f *parser.ASTFile) {
-	if int(fileID) < len(t.Files) {
-		for _, id := range t.FileSymbols[fileID] {
-			if int(id) < len(t.Symbols) && t.Symbols[id].Kind != SymPackage {
-				if curID, ok := t.ByName[t.Symbols[id].FullName]; ok && curID == id {
-					delete(t.ByName, t.Symbols[id].FullName)
+// RebuildVisibility constructs the file visibility bitset matrix from the
+// current Files slice, including transitive public imports.
+func (t *SymbolTable) RebuildVisibility() {
+	numFiles := len(t.Files)
+	t.Vis = NewVisibility(numFiles)
+	if numFiles == 0 {
+		return
+	}
+
+	publicBits := make([][]uint64, numFiles)
+	for i := range publicBits {
+		publicBits[i] = make([]uint64, t.Vis.NumWords())
+	}
+
+	for i, f := range t.Files {
+		callerID := uint32(i)
+		t.Vis.SetVisible(callerID, callerID)
+		if f == nil {
+			continue
+		}
+		for _, imp := range f.Imports {
+			impPath := imp.Path.String(f.Src)
+			if targetID, ok := t.FileIDs[impPath]; ok {
+				t.Vis.SetVisible(callerID, targetID)
+				if imp.Kind == parser.ImportPublic {
+					publicBits[callerID][int(targetID)/64] |= uint64(1) << (targetID % 64)
 				}
 			}
 		}
-		t.FileSymbols[fileID] = t.FileSymbols[fileID][:0]
+	}
+
+	// Fixed-point propagation handles public imports regardless of Files order.
+	for changed := true; changed; {
+		changed = false
+		for i, f := range t.Files {
+			if f == nil {
+				continue
+			}
+			callerID := uint32(i)
+			for _, imp := range f.Imports {
+				impPath := imp.Path.String(f.Src)
+				targetID, ok := t.FileIDs[impPath]
+				if !ok {
+					continue
+				}
+				if imp.Kind == parser.ImportPublic {
+					for w := 0; w < t.Vis.NumWords(); w++ {
+						before := publicBits[callerID][w]
+						after := before | publicBits[targetID][w]
+						if after != before {
+							publicBits[callerID][w] = after
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for i, f := range t.Files {
+		if f == nil {
+			continue
+		}
+		callerID := uint32(i)
+		for _, imp := range f.Imports {
+			impPath := imp.Path.String(f.Src)
+			if targetID, ok := t.FileIDs[impPath]; ok {
+				t.Vis.MergeBits(callerID, publicBits[targetID])
+			}
+		}
+	}
+}
+
+// AddFile registers a new file in the SymbolTable, updates visibility, and indexes its symbols.
+func (t *SymbolTable) AddFile(f *parser.ASTFile) uint32 {
+	if existingID, ok := t.FileIDs[f.Path]; ok {
+		t.ReindexFile(existingID, f)
+		t.RebuildVisibility()
+		return existingID
+	}
+	fileID := uint32(len(t.Files))
+	t.FileIDs[f.Path] = fileID
+	t.Files = append(t.Files, f)
+	t.FileSymbols = append(t.FileSymbols, nil)
+	if t.uses != nil {
+		t.uses = append(t.uses, make(map[uint32]struct{}))
+	}
+	t.RebuildVisibility()
+	t.indexFileSymbols(fileID, f)
+	return fileID
+}
+
+// DirectImporters returns IDs of files that directly import canonicalPath.
+func (t *SymbolTable) DirectImporters(canonicalPath string) []uint32 {
+	var out []uint32
+	for i, f := range t.Files {
+		if f == nil || f.Path == canonicalPath {
+			continue
+		}
+		for _, imp := range f.Imports {
+			if imp.Path.String(f.Src) == canonicalPath {
+				out = append(out, uint32(i))
+				break
+			}
+		}
+	}
+	return out
+}
+
+// ClearFileSymbols removes all symbol table entries belonging to fileID.
+func (t *SymbolTable) ClearFileSymbols(fileID uint32) {
+	if int(fileID) >= len(t.FileSymbols) {
+		return
+	}
+	for _, id := range t.FileSymbols[fileID] {
+		if int(id) >= len(t.Symbols) {
+			continue
+		}
+		sym := t.Symbols[id]
+		if sym.Kind != SymPackage {
+			if curID, ok := t.ByName[sym.FullName]; ok && curID == id {
+				delete(t.ByName, sym.FullName)
+			}
+			switch sym.Kind {
+			case SymMessage:
+				delete(t.MessageFields, "."+sym.FullName)
+			case SymEnum:
+				delete(t.EnumValues, "."+sym.FullName)
+			case SymExtension:
+				key := ExtKey{Extendee: sym.Extendee, Tag: sym.TagNumber}
+				if curID, ok := t.Extensions[key]; ok && curID == id {
+					delete(t.Extensions, key)
+				}
+			}
+		}
+		t.Symbols[id] = Symbol{}
+		t.freeIDs = append(t.freeIDs, id)
+	}
+	t.FileSymbols[fileID] = t.FileSymbols[fileID][:0]
+}
+
+// ReindexFile replaces a single file's AST in the SymbolTable and re-indexes its symbols.
+func (t *SymbolTable) ReindexFile(fileID uint32, f *parser.ASTFile) {
+	if int(fileID) < len(t.Files) {
+		t.ClearFileSymbols(fileID)
 		t.Files[fileID] = f
 	}
-	t.indexFileSymbols(fileID, f)
+	if f != nil {
+		t.indexFileSymbols(fileID, f)
+	}
 }
 
 func (t *SymbolTable) addSymbol(kind SymbolKind, fileID uint32, parentID uint32, name string, fullName string, nodeIdx uint32) uint32 {
-	symID := uint32(len(t.Symbols))
-	sym := Symbol{
-		ID:        symID,
-		Kind:      kind,
-		FileID:    fileID,
-		ParentID:  parentID,
-		Name:      name,
-		FullName:  fullName,
-		NodeIndex: nodeIdx,
+	var symID uint32
+	if n := len(t.freeIDs); n > 0 {
+		symID = t.freeIDs[n-1]
+		t.freeIDs = t.freeIDs[:n-1]
+		t.Symbols[symID] = Symbol{
+			ID:        symID,
+			Kind:      kind,
+			FileID:    fileID,
+			ParentID:  parentID,
+			Name:      name,
+			FullName:  fullName,
+			NodeIndex: nodeIdx,
+		}
+	} else {
+		symID = uint32(len(t.Symbols))
+		t.Symbols = append(t.Symbols, Symbol{
+			ID:        symID,
+			Kind:      kind,
+			FileID:    fileID,
+			ParentID:  parentID,
+			Name:      name,
+			FullName:  fullName,
+			NodeIndex: nodeIdx,
+		})
 	}
-	t.Symbols = append(t.Symbols, sym)
 	if int(fileID) < len(t.FileSymbols) && kind != SymPackage {
 		t.FileSymbols[fileID] = append(t.FileSymbols[fileID], symID)
 	}

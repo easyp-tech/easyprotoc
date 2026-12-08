@@ -103,6 +103,9 @@ func (t *SymbolTable) ResolveTypes() {
 
 // ResolveFile resolves field types, service method input/output types, and extension extendees for a single file.
 func (t *SymbolTable) ResolveFile(fileID uint32, f *parser.ASTFile) {
+	if f == nil {
+		return
+	}
 	pkg := f.Package.String(f.Src)
 	features := fileFeatures(f)
 
