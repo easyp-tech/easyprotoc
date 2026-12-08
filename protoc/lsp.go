@@ -393,6 +393,230 @@ func (s *LSPSession) Files() []string {
 	return out
 }
 
+// HasFile reports whether canonicalPath is currently indexed in the session.
+func (s *LSPSession) HasFile(canonicalPath string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.symTable == nil {
+		return false
+	}
+	clean := normalizeCanonical(canonicalPath)
+	id, ok := s.symTable.FileIDs[clean]
+	return ok && int(id) < len(s.symTable.Files) && s.symTable.Files[id] != nil
+}
+
+// EnsureFilesLoaded parses, links, and indexes any canonicalPaths (and their
+// transitive imports) that are not yet loaded in the session.
+func (s *LSPSession) EnsureFilesLoaded(ctx context.Context, canonicalPaths []string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if len(canonicalPaths) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	if s.symTable == nil {
+		s.mu.Unlock()
+		return errors.New("LSP session not initialized")
+	}
+	missing := make([]string, 0, len(canonicalPaths))
+	seenMissing := make(map[string]bool, len(canonicalPaths))
+	for _, p := range canonicalPaths {
+		clean := normalizeCanonical(p)
+		if clean == "" || seenMissing[clean] {
+			continue
+		}
+		if id, ok := s.symTable.FileIDs[clean]; ok && int(id) < len(s.symTable.Files) && s.symTable.Files[id] != nil {
+			continue
+		}
+		seenMissing[clean] = true
+		missing = append(missing, clean)
+	}
+	if len(missing) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	overlaysSnap := make(map[string][]byte, len(s.overlays))
+	for k, v := range s.overlays {
+		overlaysSnap[k] = v
+	}
+	cfg := s.cfg
+	s.mu.Unlock()
+
+	_, readFile, resolvePath := cfg.sources(ctx, true)
+	threads := cfg.concurrency
+	if threads <= 0 {
+		threads = runtime.NumCPU()
+	}
+	if threads > len(missing) {
+		threads = len(missing)
+	}
+
+	type loadedItem struct {
+		canonical string
+		src       []byte
+		ast       *parser.ASTFile
+		ok        bool
+	}
+	loaded := make([]loadedItem, len(missing))
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(threads)
+	for w := 0; w < threads; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(missing) {
+					return
+				}
+				if ctx != nil && ctx.Err() != nil {
+					return
+				}
+				clean := missing[idx]
+				var src []byte
+				if ov, ok := overlaysSnap[clean]; ok {
+					src = ov
+				} else {
+					canon, _, rErr := resolvePath(clean)
+					if rErr != nil {
+						continue
+					}
+					var err error
+					src, err = readFile(canon)
+					if err != nil {
+						continue
+					}
+					clean = canon
+				}
+				ast, pErr := parseProtoSource(clean, src)
+				if pErr != nil && ast == nil {
+					continue
+				}
+				loaded[idx] = loadedItem{canonical: clean, src: src, ast: ast, ok: true}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	byCanon := make(map[string]loadedItem, len(loaded))
+	for _, item := range loaded {
+		if item.ok {
+			byCanon[item.canonical] = item
+		}
+	}
+
+	var batch []*parser.ASTFile
+	visited := make(map[string]bool, len(byCanon)*2)
+	visiting := make(map[string]bool)
+	importDiags := make(map[string][]LSPDiagnostic)
+
+	var collect func(path string) bool
+	collect = func(path string) bool {
+		clean := normalizeCanonical(path)
+		if id, ok := s.symTable.FileIDs[clean]; ok && int(id) < len(s.symTable.Files) && s.symTable.Files[id] != nil {
+			return true
+		}
+		if visited[clean] || visiting[clean] {
+			return true
+		}
+
+		var ast *parser.ASTFile
+		var src []byte
+		if item, ok := byCanon[clean]; ok {
+			ast = item.ast
+			src = item.src
+		} else {
+			if ov, ok := s.overlays[clean]; ok {
+				src = ov
+			} else {
+				var err error
+				src, err = s.readFromBaseLocked(ctx, clean)
+				if err != nil {
+					return false
+				}
+			}
+			var pErr error
+			ast, pErr = parseProtoSource(clean, src)
+			if pErr != nil && ast == nil {
+				return false
+			}
+		}
+
+		visiting[clean] = true
+		s.rawSrc[clean] = src
+		delete(s.lineIdx, clean)
+
+		if hasSyntaxErrors(ast) {
+			li := s.getLineIndexLocked(clean, src)
+			s.diags[clean] = astDiagnosticsToLSP(clean, src, li, ast.Errors)
+			visiting[clean] = false
+			visited[clean] = true
+			return false
+		}
+
+		for _, imp := range ast.Imports {
+			impPath := imp.Path.String(ast.Src)
+			if !collect(impPath) {
+				li := s.getLineIndexLocked(clean, src)
+				importDiags[clean] = append(importDiags[clean], LSPDiagnostic{
+					Path:    clean,
+					Range:   li.spanToRange(src, imp.Span),
+					Message: fmt.Sprintf("Import %q was not found or had errors.", impPath),
+				})
+			}
+		}
+
+		ast.Tokens = nil
+		visiting[clean] = false
+		visited[clean] = true
+		batch = append(batch, ast)
+		return true
+	}
+
+	for _, item := range loaded {
+		if !item.ok {
+			continue
+		}
+		s.workspaceSet[item.canonical] = true
+		collect(item.canonical)
+	}
+
+	if len(batch) == 0 {
+		return nil
+	}
+
+	addedIDs := s.symTable.AddFiles(batch)
+	for _, id := range addedIDs {
+		if int(id) >= len(s.symTable.Files) || s.symTable.Files[id] == nil {
+			continue
+		}
+		f := s.symTable.Files[id]
+		s.symTable.ResolveFile(id, f)
+		s.symTable.ValidateFile(f)
+		options.EvaluateFile(s.symTable, id, f)
+
+		src := origSource(f)
+		li := s.getLineIndexLocked(f.Path, src)
+		var fileDiags []LSPDiagnostic
+		fileDiags = append(fileDiags, importDiags[f.Path]...)
+		fileDiags = append(fileDiags, astDiagnosticsToLSP(f.Path, src, li, f.Errors)...)
+		if len(fileDiags) > 0 {
+			s.diags[f.Path] = fileDiags
+		}
+	}
+	return nil
+}
+
 func (s *LSPSession) applySourceLocked(ctx context.Context, clean string, buf []byte) ([]LSPDiagnostic, error) {
 	ast, err := parseProtoSource(clean, buf)
 	if err != nil && ast == nil {
