@@ -1103,7 +1103,10 @@ func (p *Parser) parseMessageBody(msgIdx uint32, startPos uint32, openBraceSpan 
 			}
 		case "map":
 			p.next()
-			fldIdx, entryMsgIdx := p.parseMapField(nil, tok)
+			fldIdx, entryMsgIdx, ok := p.parseMapField(nil, tok)
+			if !ok {
+				continue
+			}
 			nestedMsgIndices = append(nestedMsgIndices, entryMsgIdx)
 			fieldIndices = append(fieldIndices, fldIdx)
 			decls = append(decls, DeclRef{Kind: DeclField, Index: fldIdx})
@@ -1600,34 +1603,34 @@ func (p *Parser) parseGroup(
 	return fldIdx, groupMsgIdx, true
 }
 
-func (p *Parser) parseMapField(parent *MessageNode, mapTok lexer.Token) (fldIdx uint32, entryMsgIdx uint32) {
+func (p *Parser) parseMapField(parent *MessageNode, mapTok lexer.Token) (fldIdx uint32, entryMsgIdx uint32, ok bool) {
 	if !p.expectPunct('<') {
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 
 	keyTypeSpan, keySrcSpan := p.parseFullIdentWithSpan()
 	if keyTypeSpan.IsEmpty() {
 		p.errorAt(p.peek(), "expected map key type")
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 
 	if !p.expectPunct(',') {
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 
 	valTypeSpan, valSrcSpan := p.parseFullIdentWithSpan()
 	if valTypeSpan.IsEmpty() {
 		p.errorAt(p.peek(), "expected map value type")
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 
 	if !p.expectPunct('>') {
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 
 	mapTypeSpan := TextSpan{Start: mapTok.Start, End: p.lastTokenEnd()}
@@ -1635,19 +1638,19 @@ func (p *Parser) parseMapField(parent *MessageNode, mapTok lexer.Token) (fldIdx 
 	nameSpan, ok := p.expectIdent("map field name")
 	if !ok {
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 
 	if !p.expectPunct('=') {
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 
 	numTok := p.peek()
 	if numTok.Kind != lexer.KindInt {
 		p.errorAt(numTok, "expected field number for map")
 		p.recoverStatement()
-		return 0, 0
+		return 0, 0, false
 	}
 	p.next()
 	numVal, _ := strconv.ParseInt(string(p.src[numTok.Start:numTok.Start+numTok.Len]), 0, 32)
@@ -1731,7 +1734,7 @@ func (p *Parser) parseMapField(parent *MessageNode, mapTok lexer.Token) (fldIdx 
 		DefaultValSpan:    defaultValSpan,
 		DefaultOpt:        defaultOpt,
 	})
-	return fldIdx, entryMsgIdx
+	return fldIdx, entryMsgIdx, true
 }
 
 func (p *Parser) parseOneof(msgName string, oneofIndex int32, oneofTok lexer.Token) (uint32, []uint32, []uint32) {
@@ -2060,7 +2063,7 @@ func (p *Parser) parseEnum(parent *MessageNode, enumTok lexer.Token) (uint32, bo
 	openBraceTok := p.peek()
 	if !p.expectPunct('{') {
 		p.recoverStatement()
-		return 0, true
+		return 0, false
 	}
 	openBraceSpan := TextSpan{Start: openBraceTok.Start, End: openBraceTok.Start + openBraceTok.Len}
 
@@ -2179,7 +2182,7 @@ func (p *Parser) parseService(svcTok lexer.Token) (uint32, bool) {
 	openBraceTok := p.peek()
 	if !p.expectPunct('{') {
 		p.recoverStatement()
-		return 0, true
+		return 0, false
 	}
 	openBraceSpan := TextSpan{Start: openBraceTok.Start, End: openBraceTok.Start + openBraceTok.Len}
 
