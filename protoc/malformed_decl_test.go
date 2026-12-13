@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/easyp-tech/easyprotoc/protoc"
+	"github.com/easyp-tech/easyprotoc/protoc/syntax"
 )
 
 // Malformed declarations must yield a diagnostic, not a panic, a hang or an
@@ -31,5 +32,24 @@ func TestNamelessDeclarationsReportErrors(t *testing.T) {
 				t.Fatalf("Compile error = %v, want ErrCompilationFailed", err)
 			}
 		})
+	}
+}
+
+func TestUnclosedMapReturnsSyntaxError(t *testing.T) {
+	src := []byte("message M { map<string, string x = 1; }\n")
+	file, err := syntax.Parse("bad.proto", src)
+	if !errors.Is(err, syntax.ErrSyntax) || file == nil {
+		t.Fatalf("syntax.Parse = %v, %v; want partial file and ErrSyntax", file, err)
+	}
+	var diags []protoc.Diagnostic
+	_, err = protoc.Compile(t.Context(), []string{"bad.proto"},
+		protoc.WithResolverOnly(protoc.MemResolver{"bad.proto": src}),
+		protoc.WithErrorHandler(func(d protoc.Diagnostic) { diags = append(diags, d) }))
+	if !errors.Is(err, protoc.ErrCompilationFailed) {
+		t.Fatalf("Compile error = %v, want ErrCompilationFailed", err)
+	}
+	want := protoc.Diagnostic{Path: "bad.proto", Line: 1, Col: 32, Message: "expected '>'"}
+	if len(diags) != 1 || diags[0] != want {
+		t.Errorf("diagnostics = %v, want %v", diags, want)
 	}
 }
